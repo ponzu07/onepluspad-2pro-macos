@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano's audio DSP (ADSP, LPASS), which runs the charger firmware. UniXNU-sheng's AdspProbe.cpp (SM8550, hardware-verified there;
-// UPSTREAM) with SM8750's addresses and two changes: the secure calls go through Sm8750Scm (Adreno830, MIT: the SM8750 wait-queue
-// protocol, verified there for the GPU's PAS), and there is a console line at every stage.
+// 充電制御も担う音声DSP。UniXNU-shengのAdspProbe.cpp(SM8550、UPSTREAM参照)をSM8750向けに移植。
+// IPCC割り込みで通知を受け、セキュア呼び出しにはAdreno830由来のSm8750Scm(MIT)を使う。
 //
 // The bring-up is sheng's: our SMP2P item, the doorbells, the AOSS load_state "adsp", the lcx/lmx proxy votes, the DTB image (PAS 36)
 // and the DSP image (PAS 1), "ready" on SMP2P, then GLINK and the IPC router. A DSP that is running already is left alone.
@@ -34,6 +33,7 @@
 #include <libkern/crc.h>
 #include <sys/errno.h>
 #include <stdarg.h>
+#include "Sm8750Ipcc.h"
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750ScmLock.h>
 #include <Sm8750RpmhVote.h>
@@ -63,15 +63,14 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 }
 
 namespace {
-// IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
+using namespace Sm8750Ipcc;
+// IPCC (drivers/mailbox/qcom-ipcc.c)
 constexpr uint32_t kIpccConfig = 0x08, kIpccClearOnRecvRd = 1u << 0;
 constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10;
 constexpr uint32_t kIpccRecvEnable = 0x14, kIpccRecvDisable = 0x18, kIpccRecvClear = 0x1c;
 constexpr uint32_t kIpccNone = 0xffffffffu;
 // sm8750.dtsi ipcc: mailbox@406000, interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH> (INTID 261).
 constexpr uint32_t kIpccSpi = 229u, kIpccIntid = kIpccSpi + 32u;
-constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
-constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kMutex = ERHAI_ADSP_MUTEX;
 constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS;
@@ -80,7 +79,7 @@ constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZ
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvSend = 16;
+constexpr uint32_t kEvSend = 16;
 // Six channels: Sm8750Power's IPCRTR and PMIC_RTR_ADSP_APPS, then the clients' (Sm8750AdspContract.h); a queue of 16 messages each.
 constexpr unsigned kClients = SM8750_ADSP_CHANNELS, kQueue = 16;
 static_assert(kClients <= QCOM_GLINK_MAX_CHANNELS, "a GLINK channel per client slot");
@@ -290,10 +289,9 @@ void ipccPrimaryIrq(void *) {
     for (;;) {
         const uint32_t id = rd(gIpcc, kIpccRecvId);
         if (id == kIpccNone) break;
-        if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
-        else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
-        else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
-        else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
+        const uint32_t event = ipccEvent(id);
+        if (!event) wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
+        bits |= event;
         wr(gIpcc, kIpccRecvClear, id);
     }
     if (bits) wake(bits);
@@ -312,9 +310,7 @@ uint32_t pollHardware() {
             const uint32_t id = rd(gIpcc, kIpccRecvId);
             if (id == kIpccNone) break;
             wr(gIpcc, kIpccRecvClear, id);
-            if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
-            else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
-            else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            bits |= ipccEvent(id);
         }
         if (glinkRxPending()) bits |= kEvGlink;
     }
@@ -846,11 +842,12 @@ bool enableDoorbells() {
     const uint32_t cfg = rd(gIpcc, kIpccConfig);
     if (cfg & kIpccClearOnRecvRd) wr(gIpcc, kIpccConfig, cfg & ~kIpccClearOnRecvRd);
     // Mask our signals and drain any stale boot-era pending doorbells before attaching level-high SPI 229.
-    for (unsigned i = 0; i < 3; ++i) wr(gIpcc, kIpccRecvDisable, enable[i]);
+    for (uint32_t id : enable) wr(gIpcc, kIpccRecvDisable, id);
+    wr(gIpcc, kIpccRecvDisable, kSoccpSmp2p);
     for (unsigned n = 0; n < 32; ++n) {
         const uint32_t id = rd(gIpcc, kIpccRecvId);
         if (id == kIpccNone) break;
-        if (id != enable[0] && id != enable[1] && id != enable[2]) wr(gIpcc, kIpccRecvDisable, id);
+        if (!ipccEvent(id)) wr(gIpcc, kIpccRecvDisable, id);
         wr(gIpcc, kIpccRecvClear, id);
     }
     uint32_t readback = 0;
@@ -1013,7 +1010,7 @@ bool startGlink() {
 // the carveout soccp_mem, the CX and MX proxy domains while it starts, SMP2P with remote pid 19 over SMEM items 617 (in) and 616
 // (out), IPCC client 46, a start that waits at most 5 s; the D-state bits 2 D0, 4 D1, 8 D3. Runs on the DSP thread: the firmware
 // reads and the secure calls are its own.
-constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616, kClientSoccp = 46;
+constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616;
 constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
 constexpr uint64_t kSoccpBase = ERHAI_ADSP_SOCCP_BASE, kSoccpSize = ERHAI_ADSP_SOCCP_SIZE;
 constexpr uint16_t kSdamPpid = ERHAI_ADSP_SDAM_PPID;
@@ -1049,8 +1046,7 @@ bool soccpProxy(bool on) {
     return !krc && !krm;
 }
 
-// SMP2P with the SoCCP, polled (its doorbell is not taken): our item made before the start, as Linux's smp2p does at its probe;
-// returns the slave-kernel bits seen so far (fatal 0, ready 1, handover 2), 0 before the SoCCP has made its item.
+// SoCCPが共有領域を作るまでは0、作成後は相手の状態を返す。
 uint32_t serviceSoccpSmp2p(const QcomSmemPartition &part) {
     if (!gSoccpP2p.out) return 0;
     if (!gSoccpP2p.in) {
@@ -1135,6 +1131,9 @@ void startSoccp(bool serviceDsp) {
             kPasSoccp, rc, soccpDstateName(now), now);
         return;
     }
+    // 起動後も受信を処理できる場合だけ通知を許可し、それ以前の状態は直後に共有領域から読む。
+    if (serviceDsp && gSoccpP2p.out)
+        wr(gIpcc, kIpccRecvEnable, kSoccpSmp2p);
     // D3, a fatal report or kSoccpStartMs after auth_and_reset, whichever comes first.
     const uint64_t started = nowMs();
     uint32_t now = sm8750_soccp_dstate(), bits = serviceSoccpSmp2p(part);
