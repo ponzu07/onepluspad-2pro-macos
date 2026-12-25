@@ -25,7 +25,7 @@
 //   c3 rails  vreg_l2d_0p88 (the M31's vdd), vreg_l15b_1p8 and vreg_l5b_3p1 (the repeater's vdd18 and vdd3) voted on through
 //             RPMh (mode, set point, enable), read back over SPMI. vreg_l3g_1p2 (the
 //             M31's vdda12) is never voted: it is also the UFS PHY's PLL rail (on whenever UFS runs).
-//   c4 repeater  enabled, the board's tuning (piano's DT) when it was found off, device mode (no forced 19.2 MHz host clock),
+//   c4 repeater  enabled, the board's tuning, device mode (no forced 19.2 MHz host clock),
 //             status OK awaited (only when its APID belongs to EE 0, else nothing is written).
 //   c5 PHY    the M31 eUSB2 PHY reset (GCC QUSB2PHY_PRIM_BCR) and initialised from Sm8750UsbHw.h's kM31Init (the stock firmware's
 //             sequence; its end state is what the fastboot path reads), read back.
@@ -102,9 +102,8 @@ struct RailRead {
 // The set point voted: the PMIC's own when it is within the DT's range, else the DT minimum (never above the maximum).
 inline uint16_t voteMv(const Rail &r, const RailRead &s) { return s.read && s.mv >= r.minMv && s.mv <= r.maxMv ? s.mv : r.minMv; }
 
-// The repeater's board tuning: piano's DT phy@fd00 (qcom,tune-usb2-amplitude 0x0e, qcom,tune-res-fsdif 1, qcom,tune-usb2-disc-thres
-// 7, qcom,tune-usb2-preem 6, qcom,squelch-detector-bp -3000 = code 3 of the -6000..+1000 bp scale in steps of 1000), into the
-// registers Linux's repeater driver names for those properties. Board facts, the same on every unit (no calibration).
+// 通電済みでも振幅と受信判定に起動時の値が残る。Linuxのphy-qcom-eusb2-repeater.cと同じく
+// 初期化時にsm8750-erhai.dtsの指定値を適用し、表にないレジスターは変更しない。
 struct RegByte { uint8_t reg, value; };
 constexpr RegByte kRptTune[] = {
 #include "ErhaiUsbRepeater.inc"
@@ -749,9 +748,8 @@ template <class H> void stepRepeater(H &h, Result &res)
   bool read = h.spmiRead(p, kRepeaterStatus, &st) == 0 && h.spmiRead(p, kRepeaterEnable, &en) == 0 && h.spmiRead(p, kRptForceEn5, &fe) == 0 &&
               h.spmiRead(p, kRptForceVal5, &fv) == 0;
   for (unsigned i = 0; i < sizeof tune && read; ++i) read = h.spmiRead(p, uint8_t(kRptTuneFirst + i), &tune[i]) == 0;
-  const bool wasOn = read && (st & kRptOk) && (en & kRptEnable);
   bool ok = h.spmiWrite(p, kRepeaterEnable, kRptEnable) == 0;
-  for (unsigned i = 0; i < kRptTuneCount && !wasOn && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
+  for (unsigned i = 0; i < kRptTuneCount && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
   ok = ok && h.spmiWrite(p, kRptForceEn5, 0) == 0 && h.spmiWrite(p, kRptForceVal5, 0) == 0;   // device mode
   bool ready = false;
   uint8_t v = 0;
@@ -765,11 +763,11 @@ template <class H> void stepRepeater(H &h, Result &res)
          h.spmiRead(p, kRptForceVal5, &fv2));
   for (unsigned i = 0; i < sizeof reportRegs; ++i) (void)h.spmiRead(p, reportRegs[i], &t[i]);
   res.rptInit = ok && ready;
-  res.tuned = !wasOn && ok;
+  res.tuned = ok;
   h.note("cold c4 repeater: before%s status %02x enable %02x force %02x/%02x tune [51] %02x [52] %02x [53] %02x [54] %02x [57] %02x; "
-         "enable, %s, device mode: %s; after status %02x enable %02x force %02x/%02x tune %02x %02x %02x %02x %02x: %s",
+         "enable, the board's tuning (DT), device mode: %s; after status %02x enable %02x force %02x/%02x tune %02x %02x %02x %02x %02x: %s",
          read ? "" : " (NOT all read)", st, en, fe, fv, tune[1], tune[2], tune[3], tune[4], tune[7],
-         wasOn ? "the tuning kept (it was on)" : "the board's tuning (DT)", ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
+         ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
          t[1], t[2], t[3], t[4], res.rptInit ? "ready" : "NOT ready within 10 ms");
   if (!res.rptInit) res.soft |= 1u << 4;
 }

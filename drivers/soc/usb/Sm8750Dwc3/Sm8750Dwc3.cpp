@@ -1918,10 +1918,8 @@ void handoffSet(uint32_t state)
 }
 uint32_t handoffTake() { return __atomic_exchange_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_ACQ_REL); }
 
-// The repeater's tuning while the controller is lent: the board's table (cold::kRptTune, from the device tree Linux uses on this
-// board), which Linux's repeater init writes whatever the role (phy-qcom-eusb2-repeater.c, eusb2_repeater_init). The device role
-// keeps what it found when the repeater was already on (the firmware's bytes, which differ in amplitude and squelch), so the release
-// saves those bytes before it writes the table and the reclaim writes them back: the device role gets exactly what it had.
+// 初期化を省いて引き継いだ場合は、基板の指定と異なる値が残り得る。
+// ホストに貸し出す前に現在値を保存し、返却時に元の値を復元する。
 uint8_t gRptFound[cold::kRptTuneCount];
 bool gRptSaved;
 

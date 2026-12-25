@@ -621,9 +621,11 @@ static void testReasons()
 static void testColdFromFastboot()
 {
   Model m;
+  auto &tune = m.pmic[kRepeaterPpid];
+  tune[0x52] = 1;   // 基板設定にないRES_FSDIFは実機の値を維持する。
   const Result r = coldStart(m);
-  CHECK(r.ok() && r.soft == 0 && r.votes == 3 && r.rptInit && !r.tuned && r.phyInit && !r.reset && m.crumb == 6);
-  CHECK(m.pmic[kRepeaterPpid][0x51] == 0x0a);   // the firmware's tuning is kept for a repeater that was on
+  CHECK(r.ok() && r.soft == 0 && r.votes == 3 && r.rptInit && r.tuned && r.phyInit && !r.reset && m.crumb == 6);
+  CHECK(tune[0x51] == 0x0b && tune[0x52] == 1 && tune[0x53] == 7 && tune[0x54] == 4 && tune[0x57] == 3);
   checkReady(m, "from the fastboot path");
   CHECK(m.voteWordWrites == 0);                  // GPLL0 was voted already
 }
