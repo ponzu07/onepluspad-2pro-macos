@@ -1407,6 +1407,11 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "measure-sleep"
+paths = ["tools/erhai-measure-sleep", "tests/tools/test_measure_sleep.py"]
+run = "python3 tests/tools/test_measure_sleep.py"
+
+[[test]]
 name = "video-bringup"
 paths = [
   "drivers/soc/video/",
