@@ -1055,12 +1055,12 @@ static void testLadder()
   CHECK(!h.firmware.stopSeen && !h.firmware.deleteSeen);
   CHECK(h.link.unexpected == 0 && h.ce.dropped == 0 && h.ce.refused == 0);
   // Every step was announced, in the ladder's order: 601, the data interface (625), 602 to 606, the radio's set-up (620-623,
-  // whose numbers are above the ladder's so that the older ones keep their meaning), 607 to 609, the statistics (626), the
-  // data interface's version and the receive rings (627, 628), the second round (608, 609, 626) and the hand-off.
+  // whose numbers are above the ladder's so that the older ones keep their meaning), 607, the data interface's version and the
+  // receive rings (627, 628), the scan (608, 609), the statistics (626) and the hand-off.
   static const int expected[] = {kLinkTransport, kLinkConnectHtt, kLinkConnect,    kLinkSetup,      kLinkCapability,
                                  kLinkInit,      kLinkReadyWait,  kLinkHwMode,     kLinkPdevParams, kLinkChanList,
-                                 kLinkVdev,      kLinkScanStart,  kLinkScanning,   kLinkStats,      kLinkHttVersion,
-                                 kLinkRxRings,   kLinkScanStart,  kLinkScanning,   kLinkStats,      kLinkHandOff};
+                                 kLinkVdev,      kLinkHttVersion, kLinkRxRings,    kLinkScanStart,  kLinkScanning,
+                                 kLinkStats,     kLinkHandOff};
   CHECK(h.steps.size() == sizeof expected / sizeof expected[0]);
   for (unsigned i = 0; i < h.steps.size() && i < sizeof expected / sizeof expected[0]; ++i) CHECK(h.steps[i].first == expected[i]);
   // The address in a log line: masked unless the owner asked for all of it.
@@ -1245,25 +1245,23 @@ static void testReceiveBuffers()
     }
     const auto *errors = h.firmware.ringOf(kHttRingRxdmaNonMonitorDest, 1);
     CHECK(errors && errors->kind == kHttHwToSw && errors->entryWords == kRxDmaDstEntryWords);
-    // the two rounds: nothing without the buffers, everything with them
-    CHECK(h.link.rounds[0].ran && h.link.rounds[0].completed && h.link.rounds[0].mgmtFrames == 0);
+    // the one scan runs with the buffers
+    CHECK(!h.link.rounds[0].ran);
     CHECK(h.link.rounds[1].ran && h.link.rounds[1].completed && h.link.rounds[1].mgmtFrames == 4);
     CHECK(h.link.rounds[1].networks == 3 && h.link.scan.count == 3);
-    CHECK(h.firmware.framesDropped == 4 && h.firmware.framesDelivered == 4 && h.firmware.scansSeen == 2);
+    CHECK(h.firmware.framesDropped == 0 && h.firmware.framesDelivered == 4 && h.firmware.scansSeen == 1);
     // the buffers the firmware took are the refill ring's; they return to software ring 1
     CHECK(h.firmware.refillRbm == kRxBufRbmSw1 && h.firmware.refillCookieMax < kRxRefillEntries);
     // the status buffers the hardware took were given back, and so was every error entry
     CHECK(h.firmware.statusTaken > 0 && h.htt.statusRecycled == h.firmware.statusTaken);
-    CHECK(h.htt.errorsSeen == 1);   // the one error entry of the second round (no ring existed in the first)
-    CHECK(h.firmware.word(errors->tail) == h.firmware.word(errors->head));
-    // the channel visits and the radio's statistics of each round: the radio hears in both
-    CHECK(h.link.rounds[0].visits == 21 && h.link.rounds[1].visits == 21);   // the regulatory list's channels
-    CHECK(h.link.rounds[0].visitStarts == 21);
-    CHECK(h.link.rounds[0].visit[0].freq == kScanChannels24[0] && h.link.rounds[0].visit[0].rxFrames == 1500);
-    CHECK(h.link.rounds[0].visit[0].noiseFloor == -96 && h.link.rounds[0].visit[0].busy == 4000);
-    CHECK(h.link.rounds[0].stats.seen && h.link.rounds[0].stats.locMpdus == 0 && h.link.rounds[0].stats.rxCycles == 30000);
-    CHECK(h.link.rounds[1].stats.seen && h.link.rounds[1].stats.locMpdus == 4 && h.link.rounds[1].stats.mpduErrs == 4);
-    CHECK(h.firmware.statsRequests == 2);
+    CHECK(h.htt.errorsSeen == 1);    CHECK(h.firmware.word(errors->tail) == h.firmware.word(errors->head));
+    // the channel visits and the radio's statistics
+    CHECK(h.link.rounds[1].visits == 21);   // the regulatory list's channels
+    CHECK(h.link.rounds[1].visitStarts == 21);
+    CHECK(h.link.rounds[1].visit[0].freq == kScanChannels24[0] && h.link.rounds[1].visit[0].rxFrames == 1500);
+    CHECK(h.link.rounds[1].visit[0].noiseFloor == -96 && h.link.rounds[1].visit[0].busy == 4000);
+    CHECK(h.link.rounds[1].stats.seen && h.link.rounds[1].stats.locMpdus == 4 && h.link.rounds[1].stats.mpduErrs == 0);
+    CHECK(h.firmware.statsRequests == 1);
     // the event counts: every channel-information event and every management frame, by identifier
     uint32_t chanInfo = 0, mgmt = 0, stats = 0;
     for (uint32_t i = 0; i < h.link.eventKinds; ++i) {
@@ -1271,7 +1269,7 @@ static void testReceiveBuffers()
       if (h.link.eventCount[i].id == kWmiEvtMgmtRx) mgmt = h.link.eventCount[i].count;
       if (h.link.eventCount[i].id == kWmiEvtUpdateStats) stats = h.link.eventCount[i].count;
     }
-    CHECK(chanInfo == 4 * 21 && mgmt == 4 && stats == 2 && h.link.eventKindsDropped == 0);
+    CHECK(chanInfo == 2 * 21 && mgmt == 4 && stats == 1 && h.link.eventKindsDropped == 0);
     CHECK(h.link.unexpected == 0 && h.link.unknownEvents == 0 && h.ce.dropped == 0);
   }
   {   // a firmware that refuses the data interface: no rings, one round, and the level still finishes
@@ -1284,7 +1282,7 @@ static void testReceiveBuffers()
     CHECK(h.link.httRefused && h.link.httEndpoint < 0 && h.firmware.srngSeen == 0);
     CHECK(!h.link.rounds[1].ran && h.link.rounds[0].mgmtFrames == 0 && h.firmware.scansSeen == 1);
   }
-  {   // statistics that never come: the wait runs out, they are not asked for again, the second round still runs
+  {   // statistics that never come: the wait runs out and the hand-off follows
     Host h;
     CHECK(h.start());
     h.firmware.answerStats = false;
@@ -1293,7 +1291,7 @@ static void testReceiveBuffers()
     h.begin(options);
     h.firmware.sendReady();
     CHECK(h.run(1200) == kLinkHandOff);
-    CHECK(!h.link.rounds[0].stats.seen && h.firmware.statsRequests == 1);
+    CHECK(!h.link.rounds[1].stats.seen && h.firmware.statsRequests == 1);
     CHECK(h.link.rounds[1].mgmtFrames == 4);
   }
   {   // no room for the rings, and so no pipe 4: no data interface, one round
@@ -1353,8 +1351,9 @@ static void testHandOff()
   h.firmware.sendReady();
   CHECK(h.run() == kLinkHandOff);
   CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone);
-  // both rounds ran, nothing was deleted, and the device took the profile's address
-  CHECK(h.firmware.scansSeen == 2 && !h.firmware.deleteSeen);
+  CHECK(h.firmware.scansSeen == 1 && !h.firmware.deleteSeen);
+  CHECK(!h.link.rounds[0].ran && h.link.rounds[1].completed && h.firmware.statsRequests == 1);
+  CHECK(h.firmware.framesDropped == 0 && h.firmware.framesDelivered == 4 && h.link.scan.count == 3);
   CHECK(std::memcmp(h.firmware.vdevMac, own, 6) == 0 && std::string(h.link.vdevMacFrom) == "the owner");
   CHECK(h.steps.back().first == kLinkHandOff);
   // the hook sees the events first; one it takes goes nowhere else, one it leaves is the ladder's
@@ -1674,7 +1673,7 @@ static void testFaults()
     h.begin(LinkOptions{});
     h.firmware.sendReady();
     CHECK(h.run() == kLinkHandOff);
-    CHECK(h.link.unexpected == 2);   // one in each scan round
+    CHECK(h.link.unexpected == 1);
   }
   {   // a firmware that sends no extended capability event: the initialisation goes out when the short wait is over
     Host h;

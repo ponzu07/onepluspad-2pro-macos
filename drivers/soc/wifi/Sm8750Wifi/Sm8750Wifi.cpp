@@ -2544,7 +2544,7 @@ int level6(IOService *owner)
   if (gHttPlanned) httFill(gHtt);
   note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
        "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to software ring 1)",
-       gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
+       gHttPlanned ? "planned and filled" : "not planned: the window has no room for them",
        kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios, kRxMonStatusEntries - 1);
   // The data path's rings too, so that a buffer released during the scan finds its ring.
   gDpPlanned = false;

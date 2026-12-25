@@ -686,8 +686,7 @@ inline void closeRound(Link &link)
   r.reason = link.scanReason;
 }
 
-// After a scan round: the radio's statistics, then — after the first round, with the data interface connected — its version, the
-// receive rings and the second round; then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
+// After the scan: the radio's statistics, then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
 inline void afterScan(Link &link, uint64_t nowMs)
 {
   ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
@@ -698,12 +697,6 @@ inline void afterScan(Link &link, uint64_t nowMs)
     return;
   }
   closeRound(link);
-  if (link.round == 0 && link.httEndpoint > 0) {
-    enter(link, kLinkHttVersion, nowMs);
-    link.httDeadline = nowMs + link.options.httVersionWaitMs;
-    link.pending = kLinkSendHttVersion;
-    return;
-  }
   enter(link, kLinkHandOff, nowMs);   // the teardown is the owner's from here on
   link.pending = kLinkSendNothing;
 }
@@ -1209,9 +1202,16 @@ inline int linkRun(Link &link, uint64_t nowMs)
     }
     return link.step;
   }
-  // The scan follows the virtual device once the settle time has passed.
+  // 受信リングの通知前の走査では管理フレームを受け取れない。データ経路があれば、通知後の走査だけを行う。
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
+    if (link.httEndpoint > 0) {
+      enter(link, kLinkHttVersion, nowMs);
+      link.httDeadline = nowMs + link.options.httVersionWaitMs;
+      link.pending = kLinkSendHttVersion;
+      sendPending(link, nowMs);
+      return link.step;
+    }
     enter(link, kLinkScanStart, nowMs);
     link.rounds[0].ran = true;
     link.pending = kLinkSendScan;
