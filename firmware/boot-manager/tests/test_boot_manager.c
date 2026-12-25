@@ -813,7 +813,7 @@ static void test_picker_layout_touch_and_assets(void)
         }
     }
     /* Verify every codepoint in gPickerStr and gPickerNotices exists in gPickerGlyphs. */
-    for (unsigned lang = 0U; lang < 2U; ++lang) {
+    for (unsigned lang = 0U; lang < sizeof(gPickerStr) / sizeof(*gPickerStr); ++lang) {
         for (unsigned i = 0U; i < PICKER_STR_COUNT; ++i) {
             for (const PICKER_CHAR16 *p = gPickerStr[lang][i]; *p != 0; ++p) {
                 unsigned lo = 0U, hi = PICKER_GLYPH_COUNT, found = 0U;
@@ -824,6 +824,15 @@ static void test_picker_layout_touch_and_assets(void)
                 }
                 assert(found == 1U);
             }
+        }
+    }
+    for (unsigned i = 0; i < PICKER_NOTICE_COUNT; ++i) {
+        const PICKER_CHAR16 *ja = gPickerNotices[i].Ja;
+        assert(ja && *ja);
+        for (; *ja; ++ja) {
+            unsigned k = 0;
+            while (k < PICKER_GLYPH_COUNT && gPickerGlyphs[k].Cp != (UINT16)*ja) ++k;
+            assert(k < PICKER_GLYPH_COUNT);
         }
     }
     /* Verify all 7 actual BootHandoff.h notice strings are translated in gPickerNotices. */
