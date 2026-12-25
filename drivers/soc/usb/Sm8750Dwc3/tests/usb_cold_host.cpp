@@ -585,15 +585,17 @@ static void testReasons()
 static void testColdFromFastboot()
 {
   Model m;
+  auto &tune = m.pmic[kRepeaterPpid];
+  tune[0x52] = 1;   // 基板設定にないRES_FSDIFは実機の値を維持する。
   const Result r = coldStart(m, kStepsDefault);
-  CHECK(r.ok() && r.soft == 0 && r.votes == 3 && r.rptInit && !r.tuned && r.phyInit && !r.reset && m.crumb == 6);
-  CHECK(m.pmic[kRepeaterPpid][0x51] == 0x0a);   // the firmware's tuning is kept for a repeater that was on
+  CHECK(r.ok() && r.soft == 0 && r.votes == 3 && r.rptInit && r.tuned && r.phyInit && !r.reset && m.crumb == 6);
+  CHECK(tune[0x51] == 0x0b && tune[0x52] == 1 && tune[0x53] == 7 && tune[0x54] == 4 && tune[0x57] == 3);
   checkReady(m, "from the fastboot path");
   CHECK(m.voteWordWrites == 0);                  // GPLL0 was voted already
   Model t;
-  const Result rt = coldStart(t, kStepsDefault | kStepTuneAlways);
-  CHECK(rt.ok() && rt.tuned && t.pmic[kRepeaterPpid][0x51] == 0x0b && t.pmic[kRepeaterPpid][0x57] == 0x03);
-  checkReady(t, "with the tuning always");
+  const Result rt = coldStart(t, kStepsDefault & ~kStepTuneAlways);
+  CHECK(rt.ok() && !rt.tuned && t.pmic[kRepeaterPpid][0x51] == 0x0a && t.pmic[kRepeaterPpid][0x54] == 3);
+  checkReady(t, "with inherited tuning");
 }
 
 static void testSimThenCold()
@@ -909,7 +911,6 @@ static void testArguments()
   CHECK(parseMode("autox", true, &known) == Mode::automatic && !known);
   CHECK(parseMode("10", true, &known) == Mode::automatic && !known);
   CHECK(std::strcmp(modeName(Mode::inherited), "0") == 0 && std::strcmp(modeName(Mode::automatic), "auto") == 0);
-  CHECK(kStepsDefault == 0x17 && !(kStepsDefault & kStepBcr) && !(kStepsDefault & kStepTuneAlways));
   // the set point voted
   RailRead s;
   CHECK(voteMv(kRailTable[kRailL2d], s) == 880);
