@@ -3171,7 +3171,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     if (gHttPlanned) httFill(gHtt);
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
-         gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
+         gHttPlanned ? "planned and filled" : "not planned: the window has no room for them",
          kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios,
          kRxMonStatusEntries - 1, gHtt.rbm == kRxBufRbmSw1 ? "software ring 1" : "the firmware's own manager");
   }

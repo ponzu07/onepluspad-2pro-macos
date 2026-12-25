@@ -1414,8 +1414,9 @@ static void testHandOff()
   h.firmware.sendReady();
   CHECK(h.run() == kLinkHandOff);
   CHECK(linkFinished(h.link) && h.link.error == kLinkErrNone);
-  // both rounds ran, nothing was deleted, and the device took the profile's address
-  CHECK(h.firmware.scansSeen == 2 && !h.firmware.deleteSeen);
+  CHECK(h.firmware.scansSeen == 1 && !h.firmware.deleteSeen);
+  CHECK(!h.link.rounds[0].ran && h.link.rounds[1].completed && h.firmware.statsRequests == 1);
+  CHECK(h.firmware.framesDropped == 0 && h.firmware.framesDelivered == 4 && h.link.scan.count == 3);
   CHECK(std::memcmp(h.firmware.vdevMac, own, 6) == 0 && std::string(h.link.vdevMacFrom) == "the join profile's address");
   CHECK(h.steps.back().first == kLinkHandOff);
   // the hook sees the events first; one it takes goes nowhere else, one it leaves is the ladder's
@@ -1448,6 +1449,23 @@ static void testHandOff()
   }
   h.settle();
   CHECK(idle && h.firmware.deleteSeen);
+  {
+    Host fast;
+    CHECK(fast.start());
+    options.noScan = true;
+    fast.begin(options);
+    fast.firmware.sendReady();
+    CHECK(fast.run() == kLinkHandOff && fast.firmware.srngSeen == kHttRings && !fast.firmware.scansSeen);
+  }
+  {
+    Host refused;
+    CHECK(refused.start());
+    refused.firmware.answerHtt = false;
+    options.noScan = false;
+    refused.begin(options);
+    refused.firmware.sendReady();
+    CHECK(refused.run() == kLinkHandOff && refused.link.httRefused && refused.firmware.scansSeen == 1);
+  }
   // without the hand-off the same ladder tears down as before
   Host plain;
   CHECK(plain.start());
