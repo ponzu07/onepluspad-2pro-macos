@@ -5,7 +5,7 @@
 Produces a single isolated generated header containing:
   - 16x16 supersampled rounded-corner 2-bit alpha mask,
   - Original procedural geometric OS (144x144) and utility (36x36) icons,
-  - Bilingual EN/ZH UI and BootHandoff.h safety notice strings,
+  - EN/ZH/JA UI and BootHandoff.h safety notice strings,
   - Minimal OFL-1.1 Noto Sans CJK SC bitmap glyph subset (44 px),
 all compressed with single-byte 2-bit RLE: byte = ((run_len - 1) << 2) | alpha2.
 """
@@ -27,46 +27,34 @@ FONT_PX = 44
 SUPERSAMPLE = 4
 
 UI_STRINGS = [
-    ("PICKER_STR_SELECT_OS", "Select an operating system", "选择要启动的系统"),
-    ("PICKER_STR_BOOT_PRE", "Booting ", ""),
-    ("PICKER_STR_BOOT_MID", " in ", " 秒后启动 "),
-    ("PICKER_STR_BOOT_SUF", " s", ""),
-    ("PICKER_STR_RECOV_PRE", "Entering recovery in ", ""),
-    ("PICKER_STR_RECOV_SUF", " s", " 秒后进入恢复模式"),
-    (
-        "PICKER_STR_HINT_TIMER",
-        "Vol +/- : Select   Power : Confirm   Tap : Select/Boot",
-        "音量+/-：选择   电源键：确认   触控：点击选择/启动",
-    ),
-    (
-        "PICKER_STR_HINT_PAUSED",
-        "Vol +/- : Select   Power : Confirm   Idle : %u s",
-        "音量+/-：选择   电源键：确认   无操作 %u 秒恢复",
-    ),
-    (
-        "PICKER_STR_HINT_NO_INPUT",
-        "No input device: default entry boots when timer ends",
-        "未检测到输入设备：倒计时结束后将启动默认系统",
-    ),
-    ("PICKER_STR_ACT_RESET", "Restart", "重启"),
-    ("PICKER_STR_ACT_SHUTDOWN", "Power off", "关机"),
-    ("PICKER_STR_ACT_FASTBOOT", "Fastboot", "Fastboot"),
-    ("PICKER_STR_LANG_LABEL", "中文", "EN"),
-    ("PICKER_STR_CANCEL", "Cancel", "取消"),
-    ("PICKER_STR_AUTHOR", "yzddmr6", "yzddmr6"),
-    ("PICKER_STR_ENTRY_INSTALLER", "Install and update", "安装与更新"),
+    ("PICKER_STR_SELECT_OS", "Select an operating system", "选择要启动的系统", "起動するOSを選択"),
+    ("PICKER_STR_BOOT_PRE", "Booting ", "", ""),
+    ("PICKER_STR_BOOT_MID", " in ", " 秒后启动 ", "秒後に"),
+    ("PICKER_STR_BOOT_SUF", " s", "", "を起動します"),
+    ("PICKER_STR_RECOV_PRE", "Entering recovery in ", "", ""),
+    ("PICKER_STR_RECOV_SUF", " s", " 秒后进入恢复模式", "秒後にFastbootに移るか、電源を切ります"),
+    ("PICKER_STR_HINT_TIMER", "Vol +/- : Select   Power : Confirm   Tap : Select/Boot", "音量+/-：选择   电源键：确认   触控：点击选择/启动", "音量+/-で選択   電源で決定   タップで選択/起動"),
+    ("PICKER_STR_HINT_PAUSED", "Vol +/- : Select   Power : Confirm   Idle : %u s", "音量+/-：选择   电源键：确认   无操作 %u 秒恢复", "音量+/-で選択   電源で決定   %u秒間操作がないと自動進行"),
+    ("PICKER_STR_HINT_NO_INPUT", "No input device: default entry boots when timer ends", "未检测到输入设备：倒计时结束后将启动默认系统", "入力機器がありません。時間が来ると自動で進みます"),
+    ("PICKER_STR_ACT_RESET", "Restart", "重启", "再起動"),
+    ("PICKER_STR_ACT_SHUTDOWN", "Power off", "关机", "電源オフ"),
+    ("PICKER_STR_ACT_FASTBOOT", "Fastboot", "Fastboot", "Fastboot"),
+    ("PICKER_STR_LANG_LABEL", "中文", "日本語", "EN"),
+    ("PICKER_STR_CANCEL", "Cancel", "取消", "キャンセル"),
+    ("PICKER_STR_AUTHOR", "yzddmr6", "yzddmr6", "yzddmr6"),
+    ("PICKER_STR_ENTRY_INSTALLER", "Install and update", "安装与更新", "インストールと更新"),
 ]
 
-# Exact BootHandoff.h English notice strings -> Simplified Chinese translations.
+# Exact BootHandoff.h English notice strings -> Chinese and Japanese translations.
 NOTICE_MAP = [
-    ("One-shot request could not be cleared", "一次性启动请求清除失败，已暂停自动启动"),
-    ("Requested system is not installed", "请求启动的系统未安装"),
-    ("macOS failed twice in a row; automatic boot paused", "macOS 连续启动失败两次，已暂停自动启动"),
-    ("Linux failed twice in a row; automatic boot paused", "Linux 连续启动失败两次，已暂停自动启动"),
-    ("Boot failed twice in a row; automatic boot paused", "系统连续启动失败两次，已暂停自动启动"),
-    ("BOOT.BIN failed twice; loading previous BOOT.BIN", "BOOT.BIN 连续失败两次，正在回退上一版本 BOOT.BIN"),
-    ("macOS failed twice in a row; Install and update selected", "macOS 连续启动失败两次，已选中“安装与更新”"),
-    ("Fastboot request failed", "Fastboot 请求失败"),
+    ("One-shot request could not be cleared", "一次性启动请求清除失败，已暂停自动启动", "次回の起動指定を解除できないため、自動起動を停止しました"),
+    ("Requested system is not installed", "请求启动的系统未安装", "指定したOSがインストールされていません"),
+    ("macOS failed twice in a row; automatic boot paused", "macOS 连续启动失败两次，已暂停自动启动", "macOSの起動に2回続けて失敗したため、自動起動を停止しました"),
+    ("Linux failed twice in a row; automatic boot paused", "Linux 连续启动失败两次，已暂停自动启动", "Linuxの起動に2回続けて失敗したため、自動起動を停止しました"),
+    ("Boot failed twice in a row; automatic boot paused", "系统连续启动失败两次，已暂停自动启动", "起動に2回続けて失敗したため、自動起動を停止しました"),
+    ("BOOT.BIN failed twice; loading previous BOOT.BIN", "BOOT.BIN 连续失败两次，正在回退上一版本 BOOT.BIN", "BOOT.BINでの起動に2回失敗しました。前のBOOT.BINを読み込みます"),
+    ("macOS failed twice in a row; Install and update selected", "macOS 连续启动失败两次，已选中“安装与更新”", "macOSの起動に2回続けて失敗したため、「インストールと更新」を選択しました"),
+    ("Fastboot request failed", "Fastboot 请求失败", "Fastbootへの移行に失敗しました"),
 ]
 
 
@@ -105,7 +93,7 @@ def c_u16_str(text: str) -> str:
         elif 0x20 <= cp <= 0x7E:
             parts.append(ch)
         else:
-            parts.append(f"\\x{cp:04X}")
+            parts.append(f"\\u{cp:04X}")
     return 'L"' + "".join(parts) + '"'
 
 
@@ -225,11 +213,11 @@ def draw_util_lang() -> Image.Image:
 
 def collect_codepoints() -> list[int]:
     cps = set(range(0x20, 0x7F))
-    for _, en, zh in UI_STRINGS:
-        for ch in en + zh:
+    for _, en, zh, ja in UI_STRINGS:
+        for ch in en + zh + ja:
             cps.add(ord(ch))
-    for en, zh in NOTICE_MAP:
-        for ch in en + zh:
+    for en, zh, ja in NOTICE_MAP:
+        for ch in en + zh + ja:
             cps.add(ord(ch))
     return sorted(cps)
 
@@ -317,7 +305,7 @@ def generate_header(font_path: Path) -> str:
         "",
         "typedef enum {",
     ]
-    for idx, (name, _, _) in enumerate(UI_STRINGS):
+    for idx, (name, *_) in enumerate(UI_STRINGS):
         out.append(f"  {name} = {idx},")
     out.extend([
         f"  PICKER_STR_COUNT = {len(UI_STRINGS)}",
@@ -336,24 +324,25 @@ def generate_header(font_path: Path) -> str:
         "typedef struct {",
         "  CONST PICKER_CHAR16  *En;",
         "  CONST PICKER_CHAR16  *Zh;",
+        "  CONST PICKER_CHAR16  *Ja;",
         "} PICKER_NOTICE_TR;",
         "",
-        "STATIC CONST PICKER_CHAR16 * CONST gPickerStr[2][PICKER_STR_COUNT] = {",
+        "STATIC CONST PICKER_CHAR16 * CONST gPickerStr[3][PICKER_STR_COUNT] = {",
         "  {",
     ])
-    for _, en, _ in UI_STRINGS:
-        out.append(f"    {c_u16_str(en)},")
-    out.append("  }, {")
-    for _, _, zh in UI_STRINGS:
-        out.append(f"    {c_u16_str(zh)},")
+    for lang, strings in enumerate(list(zip(*UI_STRINGS))[1:]):
+        if lang:
+            out.append("  }, {")
+        for label in strings:
+            out.append(f"    {c_u16_str(label)},")
     out.extend([
         "  }",
         "};",
         "",
         "STATIC CONST PICKER_NOTICE_TR gPickerNotices[PICKER_NOTICE_COUNT] = {",
     ])
-    for en, zh in NOTICE_MAP:
-        out.append(f"  {{ {c_u16_str(en)}, {c_u16_str(zh)} }},")
+    for en, zh, ja in NOTICE_MAP:
+        out.append(f"  {{ {c_u16_str(en)}, {c_u16_str(zh)}, {c_u16_str(ja)} }},")
     out.extend([
         "};",
         "",
