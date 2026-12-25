@@ -717,8 +717,16 @@ inline void closeRound(Link &link)
   r.reason = link.scanReason;
 }
 
-// After a scan round: the radio's statistics (bit 8), then — after the first round, with the receive buffers asked for and the
-// data interface connected — the data interface's version, the receive rings and the second round; then the teardown.
+inline bool startRxRings(Link &link, uint64_t nowMs)
+{
+  if (!(link.options.pre & kPreRxRings) || !link.options.htt || link.httEndpoint <= 0) return false;
+  enter(link, kLinkHttVersion, nowMs);
+  link.httDeadline = nowMs + link.options.httVersionWaitMs;
+  link.pending = kLinkSendHttVersion;
+  return true;
+}
+
+// 診断では受信リングの通知前後を比較する。接続時は通知後の結果だけを使う。
 inline void afterScan(Link &link, uint64_t nowMs)
 {
   const uint32_t pre = link.options.pre;
@@ -730,12 +738,7 @@ inline void afterScan(Link &link, uint64_t nowMs)
     return;
   }
   closeRound(link);
-  if (link.round == 0 && (pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
-    enter(link, kLinkHttVersion, nowMs);
-    link.httDeadline = nowMs + link.options.httVersionWaitMs;
-    link.pending = kLinkSendHttVersion;
-    return;
-  }
+  if (link.round == 0 && startRxRings(link, nowMs)) return;
   if (link.options.handOff) {
     enter(link, kLinkHandOff, nowMs);   // level 7 joins on the same device; its teardown is the owner's
     link.pending = kLinkSendNothing;
@@ -1261,17 +1264,12 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // there instead, so that a firmware death after the virtual device cannot be blamed on the scan.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
-    if (link.options.noScan && link.options.handOff) {
-      // no first round: the data interface's version and the rings (as after it), or the hand-off at once
-      if ((link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
-        enter(link, kLinkHttVersion, nowMs);
-        link.httDeadline = nowMs + link.options.httVersionWaitMs;
-        link.pending = kLinkSendHttVersion;
-      } else {
-        enter(link, kLinkHandOff, nowMs);
-        link.pending = kLinkSendNothing;
-      }
+    if (link.options.handOff && startRxRings(link, nowMs)) {
       sendPending(link, nowMs);
+      return link.step;
+    }
+    if (link.options.noScan && link.options.handOff) {
+      enter(link, kLinkHandOff, nowMs);
       return link.step;
     }
     if (link.options.pre & kPreNoScan) {
