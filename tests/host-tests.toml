@@ -744,6 +744,11 @@ paths = ["drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/Sm
 run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "adsp-ipcc"
+paths = ["drivers/soc/power/Sm8750Power/Sm8750Ipcc.h", "drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp", "drivers/soc/power/Sm8750Power/tests/ipcc_host.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/Sm8750Power/tests/ipcc_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "adsp-trace"
 paths = ["drivers/soc/power/Sm8750Power/AdspTrace.h", "drivers/soc/power/Sm8750Power/tests/trace_host.cpp"]
 run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/trace_host.cpp -o $OUT/t && $OUT/t"
