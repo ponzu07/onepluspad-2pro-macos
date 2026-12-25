@@ -132,7 +132,7 @@ struct Args {
   uint32_t handoff;   // sm8750-usb-handoff=1: Sm8750UsbHost may borrow the controller for host mode (UsbHandoff.h; default 0)
   cold::Mode cold;    // sm8750-usb-cold=0|1|auto: the inherited state only, always the cold start, or by the inherited state (default)
   bool coldKnown;     // false: sm8750-usb-cold had a value other than 0, 1, auto (then auto)
-  uint32_t coldSteps; // sm8750-usb-cold-steps=MASK: the cold start's optional parts (UsbCold.h kStep*, default 0x17)
+  uint32_t coldSteps; // sm8750-usb-cold-steps=MASK: 初期化処理の選択。既定値はUsbCold.hのkStepsDefault。
   uint32_t coldSim;   // sm8750-usb-cold-sim=MASK: the test hook, before the decision (UsbCold.h kSim*, default 0)
   uint32_t coldWait;  // sm8750-usb-cold-wait=S: no bus reset this long after RUN_STOP: a cold start (default 15, 0: no link watch)
   uint32_t wedgeSim;  // sm8750-usb-wedge-sim=N: the test hook of the controller recovery: 5 s after wake N the gadget is marked wedged
@@ -2089,10 +2089,8 @@ void handoffSet(uint32_t state)
 }
 uint32_t handoffTake() { return __atomic_exchange_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_ACQ_REL); }
 
-// The repeater's tuning while the controller is lent: the board's table (cold::kRptTune, from the device tree Linux uses on this
-// board), which Linux's repeater init writes whatever the role (phy-qcom-eusb2-repeater.c, eusb2_repeater_init). The device role
-// keeps what it found when the repeater was already on (the firmware's bytes, which differ in amplitude and squelch), so the release
-// saves those bytes before it writes the table and the reclaim writes them back: the device role gets exactly what it had.
+// 初期化を省いて引き継いだ場合や起動時に手順を指定した場合は、基板の指定と異なる値が残り得る。
+// ホストに貸し出す前に現在値を保存し、返却時に元の値を復元する。
 uint8_t gRptFound[cold::kRptTuneCount];
 bool gRptSaved;
 

@@ -25,7 +25,7 @@
 //   c3 rails  vreg_l2d_0p88 (the M31's vdd), vreg_l15b_1p8 and vreg_l5b_3p1 (the repeater's vdd18 and vdd3) voted on through
 //             RPMh (apps DRV-2 under Sm8750Gpu's DRV-2 lock word; mode, set point, enable), read back over SPMI. vreg_l3g_1p2 (the
 //             M31's vdda12) is never voted: it is also the UFS PHY's PLL rail (on whenever UFS runs).
-//   c4 repeater  enabled, the board's tuning (piano's DT) when it was found off, device mode (no forced 19.2 MHz host clock),
+//   c4 repeater  enabled, the board's tuning, device mode (no forced 19.2 MHz host clock),
 //             status OK awaited (only when its APID belongs to EE 0, else nothing is written).
 //   c5 PHY    the M31 eUSB2 PHY reset (GCC QUSB2PHY_PRIM_BCR) and initialised from Sm8750UsbHw.h's kM31Init (the stock firmware's
 //             sequence; its end state is what the fastboot path reads), read back.
@@ -95,8 +95,8 @@ enum : uint32_t {
   kStepBcr = 1u << 3,          // c2: the controller's block reset always (opt-in: it also drops what the firmware set in the globals;
                                // without it c2 still takes it for a host role it cannot prove switched, or a collapsed GDSC)
   kStepRcg = 1u << 4,          // c1: program the RCGs that are not at their rates
-  kStepTuneAlways = 1u << 5,   // c4: the DT tuning even when the repeater was found on (opt-in)
-  kStepsDefault = kStepRails | kStepRepeater | kStepPhy | kStepRcg,
+  kStepTuneAlways = 1u << 5,   // c4: 通電済みでも基板の指定値を適用する。
+  kStepsDefault = kStepRails | kStepRepeater | kStepPhy | kStepRcg | kStepTuneAlways,
   kStepsAll = 0x3fu,
 };
 // sm8750-usb-cold-sim: what simulate() leaves off before the decision (a test from ABL fastboot); several bits combine.
@@ -144,9 +144,8 @@ struct RailRead {
 // The set point voted: the PMIC's own when it is within the DT's range, else the DT minimum (never above the maximum).
 inline uint16_t voteMv(const Rail &r, const RailRead &s) { return s.read && s.mv >= r.minMv && s.mv <= r.maxMv ? s.mv : r.minMv; }
 
-// The repeater's board tuning: piano's DT phy@fd00 (qcom,tune-usb2-amplitude 0x0e, qcom,tune-res-fsdif 1, qcom,tune-usb2-disc-thres
-// 7, qcom,tune-usb2-preem 6, qcom,squelch-detector-bp -3000 = code 3 of the -6000..+1000 bp scale in steps of 1000), into the
-// registers Linux's repeater driver names for those properties. Board facts, the same on every unit (no calibration).
+// 通電済みでも振幅と受信判定に起動時の値が残る。Linuxのphy-qcom-eusb2-repeater.cと同じく
+// 初期化時にsm8750-erhai.dtsの指定値を適用し、表にないレジスターは変更しない。
 struct RegByte { uint8_t reg, value; };
 constexpr RegByte kRptTune[] = {
 #include "ErhaiUsbRepeater.inc"
