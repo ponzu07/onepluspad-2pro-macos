@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
+export LC_ALL=C
+
+sample() {
+    raw=$(sysctl -n machdep.sm8750_sleep) || return 1
+    printf '%s\n' "$raw" | awk '
+        NR != 1 || !/^on; / { exit 1 }
+        {
+            if (!match($0, /; suspends [0-9]+ [(]aborted [0-9]+[)], last [0-9]+ ms by [a-z-]+, total [0-9]+ ms;/))
+                exit 1
+            sleep = substr($0, RSTART, RLENGTH)
+            gsub(/[(),;]/, " ", sleep)
+            split(sleep, s, " ")
+            if (!match($0, /; rpmh aosd [0-9]+ entries [0-9]+[.][0-9][0-9][0-9] s, cxsd [0-9]+ entries [0-9]+[.][0-9][0-9][0-9] s, ddr +[0-9]+ entries [0-9]+[.][0-9][0-9][0-9] s;/))
+                exit 1
+            split(substr($0, RSTART, RLENGTH), r, " ")
+            # カーネルは累積秒を小数3桁で返す。
+            sub(/[.]/, "", r[11])
+            sub(/[.]/, "", r[16])
+            print s[2], s[4], s[6], s[9], s[11], r[9], r[11], r[14], r[16]
+        }
+    ' || { echo 'スリープ設定とRPMh統計を確認してください。' >&2; return 1; }
+}
+
+before=$(sample)
+echo 'Appleメニューから1回スリープし、復帰後にEnterを押してください。'
+IFS= read -r _
+after=$(sample)
+printf '%s\n' "$before" "$after" | awk '
+    NR == 1 {
+        count = $1
+        aborts = $2
+        total = $5
+        cx = $6
+        cx_ms = $7
+        ddr = $8
+        ddr_ms = $9
+        next
+    }
+    {
+        if ($1 - count != 1 || $2 != aborts || $4 ~ /^(none|aborted|cancelled|unknown)$/) {
+            printf "スリープ試行 %.0f回、直近の理由 %s。正常な復帰1回が必要です。\n", $1 - count, $4
+            exit 1
+        }
+        if ($5 - total != $3 || $6 < cx || $7 < cx_ms || $8 < ddr || $9 < ddr_ms) {
+            print "累積値が一致しないため計測できません。"
+            exit 1
+        }
+        printf "システムスリープ %.0fms、復帰理由 %s\n", $3, $4
+        printf "計測区間の差分  CX停止 %.0f回 %.0fms、DDR %.0f回 %.0fms\n", $6 - cx, $7 - cx_ms, $8 - ddr, $9 - ddr_ms
+    }
+'
