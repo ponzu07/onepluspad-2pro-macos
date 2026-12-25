@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Dark minimalist EN/ZH graphical boot picker renderer for UniXNU. */
+/* Dark minimalist EN/ZH/JA graphical boot picker renderer for UniXNU. */
 #include "Internal.h"
 #include "PickerLogic.h"
 #include "BootHandoff.h"
@@ -130,7 +130,7 @@ STATIC CONST CHAR16 *TrNotice (CONST CHAR16 *N)
   if (mLang != 0 && N != NULL)
     for (UINTN i = 0; i < PICKER_NOTICE_COUNT; ++i)
       if (StrCmp (N, gPickerNotices[i].En) == 0)
-        return gPickerNotices[i].Zh;
+        return mLang == 1 ? gPickerNotices[i].Zh : gPickerNotices[i].Ja;
   return N;
 }
 
@@ -260,13 +260,12 @@ VOID UniXNUUiPickerDrawStatus (IN UNIXNU_UI *Ui, IN UINTN Line, IN CONST CHAR16 
 
 VOID UniXNUUiPickerToggleLang (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config, IN UINTN Selected)
 {
-  mLang ^= 1U;
+  mLang = (UINT8)((mLang + 1U) % ARRAY_SIZE (gPickerStr));
   if (!UniXNUUiPickerIsActive (Ui))
     return;
   DrawBanner (Ui, Config);
   for (UINTN i = 0; i < mLay.count; ++i)
-    if (mLay.slots[i].kind != PICKER_SLOT_OS)
-      UniXNUUiPickerDrawEntry (Ui, Config, i, i == Selected);
+    UniXNUUiPickerDrawEntry (Ui, Config, i, i == Selected);
 }
 
 VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Config, IN UINTN TargetIdx,
@@ -282,13 +281,16 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
     if (Terminal)
       UnicodeSPrint (Buf, sizeof (Buf), L"%s%u%s", gPickerStr[mLang][PICKER_STR_RECOV_PRE],
                      S, gPickerStr[mLang][PICKER_STR_RECOV_SUF]);
-    else if (mLang == 0)
-      UnicodeSPrint (Buf, sizeof (Buf), L"%s%s%s%u%s", gPickerStr[0][PICKER_STR_BOOT_PRE],
-                     Config->Entries[TargetIdx].Title, gPickerStr[0][PICKER_STR_BOOT_MID],
-                     S, gPickerStr[0][PICKER_STR_BOOT_SUF]);
-    else
-      UnicodeSPrint (Buf, sizeof (Buf), L"%u%s%s", S, gPickerStr[1][PICKER_STR_BOOT_MID],
-                     Config->Entries[TargetIdx].Title);
+    else {
+      UINTN         Icon;
+      CONST CHAR16  *Label = SlotLabel (Config, TargetIdx, &Icon);
+      if (mLang == 0)
+        UnicodeSPrint (Buf, sizeof (Buf), L"%s%s%s%u%s", gPickerStr[0][PICKER_STR_BOOT_PRE], Label,
+                       gPickerStr[0][PICKER_STR_BOOT_MID], S, gPickerStr[0][PICKER_STR_BOOT_SUF]);
+      else
+        UnicodeSPrint (Buf, sizeof (Buf), L"%u%s%s%s", S, gPickerStr[mLang][PICKER_STR_BOOT_MID], Label,
+                       gPickerStr[mLang][PICKER_STR_BOOT_SUF]);
+    }
   }
   DrawBand (Ui->Gop, mLay.status_y, Buf, mPal[C_FG]);
   if (!HasInput || RemMs >= 0) {
