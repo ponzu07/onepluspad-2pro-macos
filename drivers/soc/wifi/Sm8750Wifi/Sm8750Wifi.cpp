@@ -117,6 +117,7 @@ void erhai_wifi_release_firmware();
 #include "WifiNameScan.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiUserControl.h"
+#include "WifiWakeScan.h"
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
 #define SM8750_WCN_RAILS_KERNEL
@@ -2909,6 +2910,7 @@ int level5(PowerState &power, const Options &opt)
 // after the window. Every wait is bounded by sm8750-wifi-wmitimeout (and sm8750-wifi-scanwait for the scan).
 // The ladder's passes (level 8's restart, after boot 10k): the current one, and the restarts so far.
 struct PassEnd {
+  uint32_t sleepGeneration = 0;
   uint32_t pass = 0;
   int level = 0;              // the level the pass reached
   bool failed = false;        // that level failed
@@ -2920,6 +2922,8 @@ struct PassEnd {
                               // back after 103 s" was the wait for a profile placed after the boot)
 };
 PassEnd gPass;
+uint32_t wakeGeneration;   // 同じ無線ワーカーが休止前の接続を再開するときだけ設定する。
+uint32_t resumeChannel(const ScanList *heard);
 bool gFastNext;               // the next pass is a fast one (restartWait decides)
 ScanEntry gLastNet;           // the network of the last open port (a copy of the join's choice; its name is never logged)
 bool gLastNetValid;
@@ -3199,6 +3203,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   // join profile already set that names the station's address gives the device that address (en1 takes the same).
   options.handOff = gArgs.level >= 7 && !(gArgs.l6pre & kPreNoScan);
   options.noScan = gPass.fast && options.handOff;
+  if (wakeGeneration && options.handOff && !options.noScan && !gRejoinScanCause && gArgs.apple80211 &&
+      (gArgs.l7 & kStaFlagNextAp) && gArgs.l7cands > 1) options.wakeChannel = resumeChannel;
   if (options.noScan)
     note("level 6: a fast restart: no scan (the last network is joined directly; sm8750-wifi-fastrestart=0 scans as the boot)");
   if (gArgs.level >= 7) options.ownMacSet = profileOwnMac(options.ownMac);
@@ -3349,9 +3355,11 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   for (uint32_t r = 0; r < 2; ++r) {
     const ScanRound &round = gLink.rounds[r];
     if (!round.ran) continue;
+    const char *phase = r || gLink.options.handOff ? "with the receive buffers" : "before the receive buffers";
+    if (!r && gLink.wakeProbe) phase = "wake channel";
     note("level 6: scan round %u (%s): %s, %u scan event(s), %u channel visit(s), %u management frame(s), %u network(s) new "
          "in this round",
-         r + 1, r ? "with the receive buffers" : "before the receive buffers",
+         r + 1, phase,
          round.completed ? wmiScanReasonName(round.reason) : round.started ? "it did not report an end" : "it did not start",
          round.scanEvents, round.channels, round.mgmtFrames, round.networks);
     // The channel visits: frequency, noise floor, and the busy and receiving shares of the visit's cycles (a radio that hears
@@ -3386,11 +3394,13 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
                               gLink.eventCount[k].count));
     note("level 6: events by identifier: %s%s", line, gLink.eventKindsDropped && i + 8 >= gLink.eventKinds ? " (and more)" : "");
   }
+  const bool singleChannel = gLink.wakeProbe && !gLink.round;
+  const uint32_t asked = singleChannel ? 1u : gLink.request.channelCount + unsigned(gLink.wakeProbe);
   note("level 6: the scan: %u channel(s) asked for, started %u, %u scan event(s), %u channel visit(s), %s%s",
-       gLink.request.channelCount, gLink.scanStarted ? 1u : 0u, gLink.scanEventsSeen, gLink.scanChannels,
+       asked, gLink.scanStarted ? 1u : 0u, gLink.scanEventsSeen, gLink.scanChannels,
        gLink.scanCompleted ? wmiScanReasonName(gLink.scanReason) : "it did not report an end",
        gLink.scanTimedOut ? " (after this driver stopped waiting for it)" : "");
-  if (!gPass.fast) publishScan(owner, gLink.scan, gArgs.bssid != 0);   // a fast pass keeps the last scan's list
+  if (!gPass.fast && !singleChannel) publishScan(owner, gLink.scan, gArgs.bssid != 0);
   note("WMI MAC config: advertised=%u submitted=%u scan=%#x default-fw=%#x",
        gLink.macConfigSeen, gLink.macConfigSent, gLink.concurrentScanConfig, gLink.firmwareModeConfig);
   note("level 6: %u commands, %u events (%u extended capability), %u management frames (%u refused by the firmware's own "
@@ -3518,6 +3528,18 @@ WifiJoinRequest joinRequest()
   const auto request = gJoinRequest;
   IOLockUnlock(gProfileLock);
   return request;
+}
+
+uint32_t resumeChannel(const ScanList *heard)
+{
+  if (!gProfileLock) return 0;
+  IOLockLock(gProfileLock);
+  const WifiJoinRequest request = gJoinRequest;
+  const uint8_t security = gProfile.security;
+  const bool allowed = gProfileSet && gProfileFromMenu && gProfileGeneration == wakeGeneration &&
+                       gUserControl.allowed(gUserControl.read()) && !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
+  IOLockUnlock(gProfileLock);
+  return wakeChannel(gLastNet, wakeGeneration, request, allowed, nowMs(), security, heard);
 }
 
 void profileClear()
@@ -3953,7 +3975,7 @@ bool profileOwnMac(uint8_t *mac)
 // name, the security and the preferred access point cross; the passphrase stays in the profile (the four-way handshake is
 // user space's, piece 3).
 uint32_t gStaProfileGeneration;   // the profile generation the join machine holds (profileToSta)
-bool profileToSta(Sta &s, uint32_t &generationSeen, uint64_t now)
+bool profileToSta(Sta &s, uint32_t &generationSeen, uint64_t now, WakeReplacement replacement)
 {
   if (!gProfileLock) return false;
   bool handed = false;
@@ -3963,6 +3985,12 @@ bool profileToSta(Sta &s, uint32_t &generationSeen, uint64_t now)
                            (gProfile.flags & Sm8750WifiProfileBssid) ? gProfile.bssid : nullptr);
     generationSeen = gProfileGeneration;
     if (handed) {
+      if (s.options.wakePartial && generationSeen != wakeGeneration) {
+        s.options.scanFirst = true;
+        const bool allowed = gProfileFromMenu && !gRejoinScanCause && gUserControl.allowed(gUserControl.read()) &&
+                             !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
+        if (replacement.matches(generationSeen, s.security, gJoinRequest, allowed)) s.verifyWake = &gLastNet;
+      }
       gStaProfileGeneration = gProfileGeneration;
       gJoinRequest.consume(now);
     }
@@ -4112,6 +4140,7 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   if (gBgScan != kBgScanSent || ev.scanId != gBgScanIdNow) return true;
   if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) {
     gBgScanRefused = !scanCompleted(ev);
+    if (!gBgScanRefused) gLink.wakeProbe = false;
     gBgScanDone = true;
   }
   return true;
@@ -4256,6 +4285,7 @@ bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint6
   if (bgScanEvent(id, payload, length)) return true;
   if (nameScanEventHook(id, payload, length)) return true;
   if (staOnEvent(gSta, id, payload, length, now)) {
+    if (gSta.wakeScanComplete) gLink.wakeProbe = false;
     saePortRelayDrain();
     return true;
   }
@@ -7532,6 +7562,7 @@ int level7(IOService *owner)
   // the night costs a join every 5 minutes and is joined again when it is back)
   static const uint32_t kRejoinBackoffMs[] = {2000, 5000, 10000, 20000, 30000, 60000, 60000, 120000, 300000};
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
+  WakeReplacement replacement;
   uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false;
   uint64_t stopRequestedAt = 0;
@@ -7618,13 +7649,14 @@ int level7(IOService *owner)
   if (o.scanFirst)
     note("level 7: Sm8750WifiRejoinScanV1 join %u: the last association ended by %s (not ours): one scan of our own before the "
          "choice", joins, staDisconnectName(gRejoinScanCause));
+  wakeScanOptions(o, gLink.wakeProbe && !gLink.round, joins);
   staBeginOnce(o, env, nowMs());
   gLink.hook = staHook;
   uint32_t generation = 0;
   uint64_t nextFileTry = 0;
   bool stopping = false, profileNoted = false, dropThisJoin = false, clientWaitOver = false;
   uint64_t stopAt = 0, clientWaitFrom = 0;
-  uint32_t userStop = 0;
+  uint32_t userStop = 0, beforeDelete = 0;
   bool userStopped = false;
   why = nullptr;
   while (!staFinished(gSta)) {
@@ -7702,6 +7734,10 @@ int level7(IOService *owner)
                      : "the level's hard deadline passed",
            staStepName(gSta.step));
       // a suspend's power hook waits 2.5 s for this thread: each answer of the teardown is then waited for 300 ms at most
+      if (requested && generation && request.nativeOwner && generation == request.generation &&
+          gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect && gLastNetValid &&
+          gLastNet.freq == gSta.choice.freq && stadetail::sameMac(gLastNet.bssid, gSta.bssid))
+        gPass.sleepGeneration = generation;
       staStop(gSta, now, requested ? 300u : 0u);
       stopping = true;
       stopAt = now;
@@ -7718,6 +7754,8 @@ int level7(IOService *owner)
       why = "the teardown did not finish in time";
       break;
     }
+    // 削除応答を処理する前の要求だけが、今回の受信結果を再評価できる。
+    if (userStopped && !gSta.peerDeleted) beforeDelete = request.generation;
     linkRun(gLink, now);
     if (gLink.step == kLinkStopped) {
       why = linkErrorName(gLink.error);
@@ -7740,7 +7778,7 @@ int level7(IOService *owner)
       holdForClient = clientWaitHold(now, clientWaitFrom, generation);
       if (waiting && !clientWaitFrom) clientWaitOver = true;
     }
-    if (!stopping && !holdForClient && !gSta.profileSet && profileToSta(gSta, generation, now) && !profileNoted) {
+    if (!stopping && !holdForClient && !gSta.profileSet && profileToSta(gSta, generation, now, joins == 2 ? replacement : WakeReplacement{}) && !profileNoted) {
       profileNoted = true;
       if (!gPass.profileAt) gPass.profileAt = now;
       note("level 7: the join profile was handed over after %llu ms: a network name of %u byte(s), %s, the access point %s "
@@ -7771,7 +7809,9 @@ int level7(IOService *owner)
   // the next pass may be a rejoin whose own scans need the radio, or the loop's end
   nameScanStop(ECANCELED, "the station's join ended");
   const uint64_t finishedAt = nowMs();
-  recordAppleJoin(generation, 2, finishedAt);
+  // 全帯域を調べても次候補がない場合、終了時点で初めて無応答が確定する。
+  const bool noAnswer = o.wakePartial && staFinished(gSta) && staAppleAssociateResult(gSta) == 9;
+  recordAppleJoin(generation, noAnswer ? 9u : 2u, finishedAt);
   // an end that was not ours (the firmware's beacon miss, the access point's deauthentication or disassociation, a kickout with
   // sm8750-wifi-kickout-ends=1) makes the next join scan first; any other end clears it
   // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md): a join that failed before an association keeps the cause, so that every
@@ -7809,7 +7849,10 @@ int level7(IOService *owner)
          WifiUserControl::serial(userStop), gSta.downSent ? 1u : 0u, gSta.peerDeleted ? 1u : 0u,
          gSta.vdevStopped ? 1u : 0u);
     if (!stoppedOnRequest && !keyUncertain) {
-      if (!joinRequest().canStart(nowMs())) note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
+      const auto next = joinRequest();
+      if (!why && joins == 1 && generation == wakeGeneration && !(userStop & WifiUserControl::kCycle))
+        replacement = wakeReplacement(gSta, generation, beforeDelete, next, nowMs());
+      if (!next.canStart(nowMs())) note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
   }
@@ -8380,6 +8423,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
 {
   PassEnd &e = gPass;
   e.pass = pass;
+  e.sleepGeneration = 0;
   e.level = 0;
   e.failed = e.opened = false;
   e.fast = pass > 1 && gFastNext;
@@ -8773,6 +8817,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
   }
   // The restart.
   __atomic_add_fetch(&gRestarts, 1u, __ATOMIC_RELEASE);
+  wakeGeneration = 0;
   if (woke || userRestart) {
     ++gRestartsWake;
     gRestartRun = 0;   // a wake is a fresh start: the cap counts again from here
@@ -8781,8 +8826,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
       if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
-          gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at))
+          gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
+        if (sameWakeJoin(gJoinRequest, e.sleepGeneration)) wakeGeneration = e.sleepGeneration;
         gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
+      }
       IOLockUnlock(gProfileLock);
     }
     if (userRestart) {
