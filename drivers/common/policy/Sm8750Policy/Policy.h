@@ -262,6 +262,13 @@ class Engine {
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
   }
 
+  bool doubleTap(const Inputs &in, bool request, Actions &out) const
+  {
+    if (!c_.act || in.screen != Screen::off || in.lid != Lid::open) return false;
+    if (request) out.add(Kind::userActive, 0, "double tap");
+    return true;
+  }
+
   // gpio95 went high (ErhaiKeyboard's erhai-keyboard-status 0 -> 1). One display wake per display-off period.
   bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
   {

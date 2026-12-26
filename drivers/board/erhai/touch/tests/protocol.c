@@ -125,6 +125,26 @@ int main(void)
     test_failures();
     test_running();
     test_report();
+    uint8_t frame[120] = {15 << 3};
+    frame[64] = (uint8_t)-frame[0];
+    assert(nt36536_double_tap(frame, sizeof(frame)));
+    assert(!nt36536_double_tap(frame, 65));
+    ++frame[64];
+    assert(!nt36536_double_tap(frame, sizeof(frame)));
+    frame[0] = 30 << 3;
+    frame[1] = 1;
+    frame[2] = 15;
+    frame[64] = 0;
+    assert(nt36536_double_tap(frame, sizeof(frame)));
+    frame[1] = 2;
+    frame[64] = 255;
+    assert(!nt36536_double_tap(frame, sizeof(frame)));
+    frame[1] = 1;
+    frame[2] = 16;
+    assert(!nt36536_double_tap(frame, sizeof(frame)));
+    memset(frame, 0x77, 6);
+    frame[64] = (uint8_t)(-6 * 0x77);
+    assert(!nt36536_double_tap(frame, sizeof(frame)));
     puts("touch protocol: passed");
     return 0;
 }

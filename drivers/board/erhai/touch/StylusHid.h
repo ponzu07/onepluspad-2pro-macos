@@ -345,17 +345,21 @@ constexpr uint8_t penScanSubcmd(uint8_t penType) {
     }
 }
 
-// Mirrors nvt_ext_cmd (yzddmr6/linux-sm8750@e87020348141 nt36536.c:1257-1290): 5 x 20 ms polls.
+// Mirrors nvt_ext_cmd (linux-sm8750 nt36536.c:1257-1290) and nvt_cmd_store (NT36536_noflash:2587-2624).
 template<class Write,class Read,class Sleep>
-bool scanModeCommand(uint8_t penType,Write write,Read read,Sleep sleep){
-    const uint8_t sub=penScanSubcmd(penType);
-    if(!sub)return false;
+bool hostCommand(uint16_t command,Write write,Read read,Sleep sleep){
     uint8_t state=0;
     for(unsigned i=0;i<5;++i){
-        if(state!=0x7f)write(uint16_t(0x7f)|(uint16_t(sub)<<8));
+        if(state!=uint8_t(command))write(command);
         sleep(20);state=read();if(!state)return true;
     }
     return false;
+}
+
+template<class Write,class Read,class Sleep>
+bool scanModeCommand(uint8_t penType,Write write,Read read,Sleep sleep){
+    const uint8_t sub=penScanSubcmd(penType);
+    return sub && hostCommand(uint16_t(0x7f)|(uint16_t(sub)<<8),write,read,sleep);
 }
 } // namespace erhaitouch::stylus
 #endif

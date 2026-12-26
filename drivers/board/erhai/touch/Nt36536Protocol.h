@@ -21,6 +21,7 @@
 #define NT36536_INFO_BYTES      38u
 /* Ten contacts of six bytes, four more bytes and the checksum; the pen's tail follows. */
 #define NT36536_TOUCH_BYTES     65u
+#define NT36536_REPORT_BYTES    120u
 #define NT36536_MAX_CONTACTS    10u
 
 struct nt36536_trim {
@@ -195,6 +196,15 @@ static inline int nt36536_touch_checksum_ok(const uint8_t *report)
     uint8_t sum = 0;
     for (unsigned i = 0; i < NT36536_TOUCH_BYTES; ++i) sum = (uint8_t)(sum + report[i]);
     return !sum;
+}
+
+/* 純正NT36536のnvt_get_gesture_info。SPIの先頭バイトを取り除いた後の位置。 */
+static inline int nt36536_double_tap(const uint8_t *report, unsigned size)
+{
+    if (size != NT36536_REPORT_BYTES || nt36536_recovery_report(report) || !nt36536_touch_checksum_ok(report)) return 0;
+    unsigned id = report[0] >> 3;
+    if (id == 30 && report[1] == 1) id = report[2];
+    return id == 15; /* DTAP_DETECT */
 }
 
 /* The contacts of a report whose checksum is right, from the sensor's width x height portrait axes to the landscape panel's.

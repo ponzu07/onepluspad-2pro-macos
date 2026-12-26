@@ -723,6 +723,15 @@ void Sm8750Policy::run()
 
     const uint64_t now = nowMs();
     const Inputs in = gather(true);
+    if (fHaveLast && fLast.lid == Lid::open && in.lid != Lid::open && in.screen == Screen::off) {
+      OSDictionary *match = IOService::nameMatching(SM8750_TOUCH_SERVICE);
+      IOService *touch = match ? IOService::copyMatchingService(match) : nullptr;
+      OSSafeReleaseNULL(match);
+      if (touch) {
+        touch->callPlatformFunction("sm8750-touch-check-cover", false, nullptr, nullptr, nullptr, nullptr);
+        touch->release();
+      }
+    }
     const bool inputsChanged = !fHaveLast || in.lid != fLast.lid || in.attached != fLast.attached || in.power != fLast.power ||
                                in.screen != fLast.screen || in.lpm != fLast.lpm || in.thermal != fLast.thermal ||
                                in.gpuClients != fLast.gpuClients;
@@ -797,6 +806,13 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
            k == Key::passThrough ? " (macOS's HID Power usage)" : "");
     perform(out, in, false);
     return k == Key::passThrough ? kIOReturnUnsupported : kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo("sm8750-policy-double-tap")) {
+    const Inputs in = gather(false);
+    Actions out;
+    if (!fEngine.doubleTap(in, param1 != nullptr, out)) return kIOReturnNotPermitted;
+    if (out.n) perform(out, in, false);
+    return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("sm8750-policy-keyboard-wake")) {
     const Inputs in = gather(false);

@@ -88,6 +88,13 @@ static void table()
                     in.attached = attached;
                     in.sleepOn = sleep > 0;
                     in.wakeMask = kWakePowerKey | kWakeKeyboard | (sleep == 2 ? kWakeLid : 0);
+                    Actions taps;
+                    const bool allowed = screen == Screen::off && lid == Lid::open;
+                    CHECK(Engine(c).doubleTap(in, false, taps) == allowed && taps.n == 0);
+                    CHECK(Engine(c).doubleTap(in, true, taps) == allowed);
+                    CHECK(str(taps) == (allowed ? "user" : ""));
+                    Actions observe;
+                    CHECK(!Engine(Config{}).doubleTap(in, true, observe) && !observe.n);
                     const View v = view(c, in, seen);
                     // The cover: acted on only with the opt-in and a hall reading; macOS's clamshell rule only with sleep, the
                     // cover-open wake, the cover seen open and a known power source; every other case locks only.

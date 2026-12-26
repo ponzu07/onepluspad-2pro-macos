@@ -1,9 +1,62 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "../StylusHid.h"
+#include "../DarkGesture.h"
 #include <cassert>
 #include <cstdio>
 using namespace erhaitouch::stylus;
+struct Dark {
+    bool ok=true, lid=true, pen=true, edge=false, tap=false, sleeping=false, irq=false;
+    unsigned writes=0, reads=0, wakes=0, waited=0, reports=0;
+    uint8_t reply=0;
+    void mask(){irq=false;}
+    bool ready(){return ok;}
+    bool allowed(bool request){if(lid && request)++wakes;return lid;}
+    bool stopPen(){return pen;}
+    void command(uint16_t value){assert(value==0x13);++writes;}
+    uint8_t status(){++reads;return reply;}
+    void sleep(unsigned ms){waited+=ms;if(sleeping)ok=false;}
+    void clear(){edge=false;}
+    bool latched(){return edge;}
+    bool doubleTap(){++reports;return tap;}
+    void arm(){assert(ok);irq=true;}
+};
+static void testDark(){
+    erhaitouch::DarkGesture g;
+    Dark d;
+    g.park(d,true);
+    assert(g.armed && d.irq && d.writes==1 && d.reads==1 && d.waited==70);
+    g.park(d,false);
+    assert(d.writes==1 && !d.reports);
+    d.edge=true;g.park(d,false);
+    assert(d.irq && !d.wakes && d.reports==1);
+    d.edge=d.tap=true;g.park(d,false);
+    assert(!g.armed && !d.irq && d.wakes==1);
+    d.edge=true;g.park(d,false);
+    assert(d.wakes==1 && d.writes==1 && !d.irq);
+    g.park(d,true);
+    assert(d.irq && !d.edge);
+    d.lid=false;d.edge=true;g.park(d,false);
+    assert(!d.irq && d.wakes==1);
+    d=Dark{};g.park(d,true);
+    d.lid=false;g.park(d,false);
+    assert(!g.armed && !d.irq && !d.reports && !d.wakes);
+    d=Dark{};d.pen=false;g.park(d,true);
+    assert(!d.writes && !d.irq);
+    d=Dark{};d.lid=false;g.park(d,true);
+    assert(!d.writes && !d.irq);
+    d=Dark{};d.ok=false;g.park(d,true);
+    assert(!d.writes && !d.irq);
+    d=Dark{};d.reply=0x13;g.park(d,true);
+    assert(d.writes==1 && d.reads==5 && !d.irq);
+    d=Dark{};d.sleeping=true;g.park(d,true);
+    assert(!g.armed && !d.irq);
+    d.ok=true;g.park(d,false);
+    assert(!d.irq && d.writes==1);
+    d=Dark{};g.park(d,true);
+    d.ok=false;d.edge=d.tap=true;g.park(d,false);
+    assert(!d.irq && !d.reports && !d.wakes);
+}
 int main(){
+    testDark();
     assert(validatePenDescriptor(kPenDescriptor.bytes,kPenDescriptor.length));
     uint8_t frame[120]={};auto *p=frame+65;p[0]=1;p[1]=0x42;p[2]=0x40;p[3]=0x2e;p[4]=0xe0;
     p[5]=0x40;p[7]=uint8_t(-30);p[8]=45;p[11]=3;

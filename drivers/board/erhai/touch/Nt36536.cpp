@@ -36,7 +36,7 @@
 #include "TouchInject.h"
 #include "TouchSpi.h"
 #include "Nt36536Protocol.h"
-#include "StylusHid.h"
+#include "DarkGesture.h"
 
 using namespace erhai;
 using namespace erhaitouch;
@@ -136,8 +136,10 @@ class ErhaiTouchHID : public IOService {
     bool configured = false, wide = false, recoveryPending = false;
     uint8_t bootFwVer = 0;
     TouchWakeMachine wakeState{};
+    DarkGesture gesture{};
+    bool gestureSupported = false;
     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
-    bool publishedAsleep = false;
+    bool publishedAsleep = false, publishedGesture = false;
     sm8750display::Follow displayFollow{};
     static void irqThread(void *context, wait_result_t);
     static void displayPowerChanged(void *context, int state);
@@ -574,6 +576,10 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
 
 IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2,
                                              void *p3, void *p4) {
+    if (name && name->isEqualTo("sm8750-touch-check-cover")) {
+        if (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) kickWorker();
+        return kIOReturnSuccess;
+    }
     if (name && name->isEqualTo(PAT_FUNCTION)) return requestRotation(reinterpret_cast<uintptr_t>(p1));
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
@@ -607,7 +613,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
 }
 
 bool ErhaiTouchHID::report() {
-    uint8_t frame[120];
+    uint8_t frame[NT36536_REPORT_BYTES];
     // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
     const unsigned frameBytes = penActive ? sizeof(frame) : NT36536_TOUCH_BYTES;
@@ -700,7 +706,12 @@ void ErhaiTouchHID::ackPendingSleep() {
     void *ref = pendingSleepRef;
     pendingSleepRef = nullptr;
     IOLockUnlock(screen.lock);
-    if (ref) acknowledgeSleepWakeNotification(ref);
+    if (ref) {
+        // 命令の応答待ち中にシステムスリープが始まっても、割り込みを止めてから承認する。
+        if (irqPin.ok) irqPin.mask();
+        gesture.armed = false;
+        acknowledgeSleepWakeNotification(ref);
+    }
 }
 
 bool ErhaiTouchHID::checkFirmwareAlive() {
@@ -730,10 +741,44 @@ uint32_t ErhaiTouchHID::serviceStep() {
     if (penRange.expire(nowMs())) releasePen();
     struct Ops {
         ErhaiTouchHID *self;
+        bool entering;
+        bool ready() const {
+            return self->gestureSupported && self->irqPin.live() &&
+                   !__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&self->systemAsleep, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&self->displayDark, __ATOMIC_ACQUIRE);
+        }
+        bool allowed(bool request) {
+            OSDictionary *match = IOService::serviceMatching("Sm8750Policy");
+            IOService *policy = match ? IOService::copyMatchingService(match) : nullptr;
+            OSSafeReleaseNULL(match);
+            if (!policy) return false;
+            const auto result = policy->callPlatformFunction("sm8750-policy-double-tap", false,
+                                                             request ? self : nullptr, nullptr, nullptr, nullptr);
+            policy->release();
+            return result == kIOReturnSuccess;
+        }
+        void mask() { if (self->irqPin.ok) self->irqPin.mask(); }
+        void clear() { self->irqPin.clear(); }
+        bool latched() { return self->irqPin.latched(); }
+        void arm() { self->irqPin.arm(); }
+        bool stopPen() { return self->applyPenScan(erhaitouch::stylus::kPenTypeOff); }
+        void command(uint16_t cmd) { nt36536_write_word(&self->spi, NT36536_HOST_COMMAND, cmd, 1); }
+        uint8_t status() {
+            uint8_t value;
+            nt36536_read(&self->spi, NT36536_HOST_COMMAND, &value, 1);
+            return value;
+        }
+        void sleep(unsigned ms) { IOSleep(ms); }
+        bool doubleTap() {
+            uint8_t frame[NT36536_REPORT_BYTES];
+            nt36536_read(&self->spi, NT36536_REPORT, frame, sizeof(frame));
+            return nt36536_double_tap(frame, sizeof(frame));
+        }
         void onSleep() {
-            if (self->irqPin.ok) self->irqPin.mask();
             self->releasePen();
             self->cancelAllTouches();
+            self->gesture.park(*this, entering);
             self->ackPendingSleep();
         }
         void syncPen() {
@@ -761,13 +806,15 @@ uint32_t ErhaiTouchHID::serviceStep() {
             ++self->edges;
             return self->report();
         }
-    } ops{this};
+    } ops{this, wakeState.phase == WakePhase::Active && !wakeState.forceReload && !recoveryPending};
 
     if (recoveryPending) wakeState.requestRecovery();
-    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
+    const bool dark = shouldSleep();
+    if (!dark) gesture.armed = false;
+    const uint32_t waitMs = wakeState.step(ops, dark, irqPin.live());
     recoveryPending = wakeState.forceReload;
     const bool asleepNow = wakeState.asleep();
-    if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
+    if (asleepNow != publishedAsleep || gesture.armed != publishedGesture || wakeState.wakes != publishedWakes ||
         wakeState.reloads != publishedReloads || wakeState.aliveSkips != publishedSkips) {
         publishedAsleep = asleepNow;
         publishedWakes = wakeState.wakes;
@@ -779,6 +826,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
         setProperty("TouchWakeAliveSkips", uint64_t(wakeState.aliveSkips), 32);
         setProperty("TouchIrqLive", irqPin.live());
         setProperty("TouchIrqArmed", irqHwArmed());
+        publishedGesture = gesture.armed;
+        setProperty("TouchDoubleTapArmed", publishedGesture);
     }
     return penRange.waitMs(nowMs(), waitMs);
 }
@@ -797,7 +846,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
         screen.uuid.hasPending() ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        ((!shouldSleep() || gesture.armed) && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
         return;
     const uint32_t clampedMs = waitMs ? waitMs : 1u;
@@ -813,7 +862,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
         screen.uuid.hasPending() ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        ((!shouldSleep() || gesture.armed) && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
@@ -960,6 +1009,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
         }
     }
     sleepNotifier = registerSleepWakeInterest(&ErhaiTouchHID::sleepWakeEntry, this);
+    gestureSupported = irqOk && watchingDisplay && sleepNotifier && screen.lock;
     if (!irqOk) {
         IOLog("ErhaiTouch: IRQ setup failed: %s; falling back to 2 ms polling\n", why);
         // open() leaves the pin masked with raw-status latching enabled.
