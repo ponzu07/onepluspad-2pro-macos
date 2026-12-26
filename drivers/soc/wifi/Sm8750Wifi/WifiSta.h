@@ -192,6 +192,7 @@ struct StaOptions {
   uint32_t phy = 0;                    // boot 10r: the most wanted (WifiHtVht.h kPhyLegacy, kPhyHt, kPhyVht)
   // One scan of our own before the choice (a rejoin after an end that was not ours: a supplicant scans after such a disconnect).
   bool scanFirst = false;
+  bool wakePartial = false;  // 復帰時に1チャンネルだけ調べた場合、失敗した相手の解放後に残りの候補を探す。
 };
 
 struct StaDma {
@@ -293,6 +294,8 @@ struct Sta {
   uint32_t commands = 0, lastCommandStep = 0;
   // the steps' progress
   uint32_t paramsSent = 0, tidsSent = 0, rescansDone = 0, scanId = 0;
+  bool wakeScanComplete = false;
+  const ScanEntry *verifyWake = nullptr;   // 新要求が選ぶ実際の候補と比較する。受信一覧には挿入しない。
   bool scanFirstDone = false;           // options.scanFirst's scan asked
   uint32_t kickouts = 0, lastKickoutReason = 0;   // kickouts kept in this association
   bool routingSent = false, scanAsked = false, scanDone = false;
@@ -520,6 +523,17 @@ struct SecurityChoice {
 };
 inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s);
 
+inline bool wakeBeacon(const ScanEntry &last, const ScanEntry &n, uint8_t security)
+{
+  if (!last.freq || last.hidden || !last.ssidLength || last.ssidLength > kSsidMax ||
+      n.freq != last.freq || n.heardFreq != last.freq || n.offChannel || n.hidden || !n.beacons ||
+      n.ssidLength != last.ssidLength || !sameMac(n.bssid, last.bssid)) return false;
+  for (unsigned i = 0; i < n.ssidLength; ++i)
+    if (last.ssidRaw[i] != n.ssidRaw[i]) return false;
+  SecurityChoice c;
+  return selectSecurity(security, n, c);
+}
+
 struct CandidateRank {
   bool compatible, preferred;
   uint32_t band;
@@ -538,7 +552,8 @@ struct CandidateRank {
 
 // Rank before limiting the list. Incompatible entries cannot crowd out a usable BSS, but remain
 // available to report a security error when no candidate matches the profile.
-inline uint32_t chooseAll(const Sta &s, StaChoice (&out)[kStaCandidatesMax], uint32_t &total, uint32_t &hidden)
+inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &hidden,
+                          const uint8_t *skip = nullptr)
 {
   total = hidden = 0;
   uint32_t outside = 0;
@@ -548,6 +563,7 @@ inline uint32_t chooseAll(const Sta &s, StaChoice (&out)[kStaCandidatesMax], uin
   CandidateRank keys[kStaCandidatesMax] = {};
   for (uint32_t i = 0; i < list.count; ++i) {
     const ScanEntry &e = list.entries[i];
+    if (skip && sameMac(e.bssid, skip)) continue;
     if (e.hidden) {
       ++hidden;
       continue;
@@ -574,15 +590,15 @@ inline uint32_t chooseAll(const Sta &s, StaChoice (&out)[kStaCandidatesMax], uin
                             band, c.rssi, c.radar};
     uint32_t at = kept;
     while (at > 0 && key.before(keys[at - 1])) --at;
-    if (at >= kStaCandidatesMax) continue;
-    const uint32_t last = kept < kStaCandidatesMax ? kept : kStaCandidatesMax - 1;
+    if (at >= capacity) continue;
+    const uint32_t last = kept < capacity ? kept : capacity - 1;
     for (uint32_t k = last; k > at; --k) {
       out[k] = out[k - 1];
       keys[k] = keys[k - 1];
     }
     out[at] = c;
     keys[at] = key;
-    if (kept < kStaCandidatesMax) ++kept;
+    if (kept < capacity) ++kept;
   }
   for (uint32_t i = 0; i < kept; ++i) {
     out[i].candidates = total;
@@ -1066,12 +1082,8 @@ inline void resetJoin(Sta &s)
   s.group = StaGroupWatch{};
 }
 
-// The next candidate after one that failed (its teardown done): the join again from its peer.
-inline void advanceCandidate(Sta &s, uint64_t nowMs)
+inline void startNextPeer(Sta &s, uint64_t nowMs)
 {
-  s.nextCandidate = false;
-  resetJoin(s);
-  ++s.candAt;
   if (!takeCandidate(s)) {
     s.step = kStaStopped;   // the last candidate's error stands
     if (s.note) s.note(s.ctx, kStaStopped, staStepName(kStaStopped));
@@ -1083,13 +1095,28 @@ inline void advanceCandidate(Sta &s, uint64_t nowMs)
   enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
 }
 
+// The next candidate after one that failed (its teardown done): the join again from its peer.
+inline void advanceCandidate(Sta &s, uint64_t nowMs)
+{
+  s.nextCandidate = false;
+  resetJoin(s);
+  ++s.candAt;
+  if (s.options.wakePartial && !s.scanFirstDone && s.candAt == s.candCount) {
+    s.options.scanFirst = true;
+    enter(s, kStaChoose, nowMs, s.options.stepMs);
+    return;
+  }
+  startNextPeer(s, nowMs);
+}
+
 // A failure of this candidate (no answer, a refusal): with another candidate left, its pieces are taken down and the next one
 // is tried; else the join fails.
 inline int failCandidate(Sta &s, int error, uint64_t nowMs)
 {
   if (s.candAt < kStaCandidatesMax) s.candResult[s.candAt] = error;
   say(s, kStaRepCandidateEnd, s.candAt + 1, uint32_t(-error));
-  if (s.candAt + 1 < s.candCount) {
+  const bool moreChannels = s.options.wakePartial && !s.scanFirstDone;
+  if (s.candAt + 1 < s.candCount || moreChannels) {
     s.failedStep = s.step;
     s.error = error;
     s.nextCandidate = true;
@@ -1180,13 +1207,14 @@ inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint
 inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req, WmiScanName &probe)
 {
   renew(req);
-  req.scanId = kAssocScanId + n;
+  req.scanId = kAssocScanId + n + unsigned(s.options.wakePartial && s.scanFirstDone);
   req.requestorId = kWmiScanRequestorId;
   req.vdevId = s.options.vdevId;
   probe = WmiScanName();
   probe.length = s.ssidLength <= kSsidMax ? s.ssidLength : kSsidMax;
   for (uint32_t i = 0; i < probe.length; ++i) probe.bytes[i] = s.ssid[i];
-  return planDirected(req, s.env.chanList, n < 2 ? n + 1 : 3u, &probe, 1);
+  const bool passive = s.options.wakePartial && s.options.scanFirst && !s.scanFirstDone;
+  return planDirected(req, s.env.chanList, !passive && n < 2 ? n + 1 : 3u, &probe, 1);
 }
 
 }  // namespace stadetail
@@ -1495,6 +1523,8 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtScan: {
     WmiScanEvent ev;
     if (!wmiParseScanEvent(ev, payload, length) || !s.scanAsked || ev.scanId != s.scanId) return false;
+    if (s.options.wakePartial && s.scanFirstDone && ev.scanId == kAssocScanId && scanCompleted(ev))
+      s.wakeScanComplete = true;
     if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) s.scanDone = true;
     return true;
   }
@@ -1552,11 +1582,20 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   case kStaChoose: {
     uint32_t total = 0, hidden = 0;
-    if (s.options.scanFirst && !s.scanFirstDone) {   // a rejoin after an end that was not ours: the list is refreshed first
-      s.scanFirstDone = true;
+    bool selected = false;
+    if (s.verifyWake) {
+      const ScanEntry &last = *s.verifyWake;
+      s.verifyWake = nullptr;
+      if (chooseAll(s, s.cand, 1, total, hidden)) {
+        const auto &n = s.cand[0].net;
+        selected = (!s.bssidGiven || sameMac(s.bssidPref, n.bssid)) && wakeBeacon(last, n, s.security);
+      }
+    }
+    if (!selected && s.options.scanFirst && !s.scanFirstDone) {   // a rejoin after an end that was not ours: the list is refreshed first
       WmiScanRequest req;
       WmiScanName probe;
       const uint32_t kind = planScan(s, 0, req, probe);
+      s.scanFirstDone = true;
       s.scanId = req.scanId;
       s.scanAsked = true;
       s.scanDone = false;
@@ -1566,7 +1605,14 @@ inline int staRun(Sta &s, uint64_t nowMs)
         fail(s, kStaErrBuild, nowMs);
       break;
     }
-    s.candCount = chooseAll(s, s.cand, total, hidden);
+    if (s.options.wakePartial && s.scanFirstDone && s.candAt == 1) {
+      // 最初の相手は既に解放済み。端末側の設定は再送せず、同じ要求の次候補から続ける。
+      s.candCount = 1 + chooseAll(s, s.cand + 1, kStaCandidatesMax - 1, total, hidden, s.cand[0].net.bssid);
+      startNextPeer(s, nowMs);
+      break;
+    }
+    const uint32_t limit = s.options.wakePartial && !s.scanFirstDone ? 1u : kStaCandidatesMax;
+    s.candCount = selected ? 1u : chooseAll(s, s.cand, limit, total, hidden);
     s.hiddenSeen = hidden;
     s.candAt = 0;
     if (!s.candCount) {

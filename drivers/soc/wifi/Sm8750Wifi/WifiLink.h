@@ -139,6 +139,7 @@ struct LinkOptions {
   // and the data interface's version are waited for, and how long the rings settle before the second scan.
   HttRx *htt = nullptr;
   uint32_t statsWaitMs = 1000, httVersionWaitMs = 2000, ringSettleMs = 300;
+  uint32_t (*wakeChannel)(const ScanList *) = nullptr;
   // The station's own address (set before the virtual device is created): it wins over every other source.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
@@ -185,6 +186,7 @@ struct Link {
   WmiServiceReady caps;
   WmiReady ready;
   WmiScanRequest request;
+  bool wakeProbe = false, wakeComplete = false;
   ScanList scan;
   int step = kLinkIdle, error = kLinkErrNone, failedStep = 0;
   int endpoint = -1;                               // the endpoint the firmware's message interface got
@@ -560,13 +562,34 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     }
     break;
   }
-  case kLinkSendScan:
+  case kLinkSendScan: {
+    bool single = false;
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
+      if (!link.round && link.options.wakeChannel && link.chanListFromEvent && link.srngSent == kHttRings &&
+          request.passive) {
+        const uint32_t freq = link.options.wakeChannel(nullptr);
+        for (uint32_t i = 0; freq && i < request.channelCount; ++i) {
+          if (request.channels[i] != freq) continue;
+          // 背景走査も同じ一覧を使う。送信するコマンドだけを直前のチャンネルに絞る。
+          const uint32_t first = request.channels[0], count = request.channelCount;
+          link.request.channels[0] = freq;
+          link.request.channelCount = 1;
+          const uint32_t length = wmiBuildStartScan(w, at, capacity, request);
+          link.request.channelCount = count;
+          link.request.channels[0] = first;
+          single = true;
+          return length;
+        }
+      }
       return wmiBuildStartScan(w, at, capacity, request);
     });
-    if (rc == 1) enter(link, kLinkScanning, nowMs);
+    if (rc == 1) {
+      if (!link.round) link.wakeProbe = single;
+      enter(link, kLinkScanning, nowMs);
+    }
     break;
+  }
   case kLinkSendCountry:
     rc = sendCountry(link, nowMs);
     break;
@@ -686,21 +709,6 @@ inline void closeRound(Link &link)
   r.reason = link.scanReason;
 }
 
-// After the scan: the radio's statistics, then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
-inline void afterScan(Link &link, uint64_t nowMs)
-{
-  ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
-  if (!link.statsSilent && !r.stats.seen && link.step != kLinkStats) {
-    enter(link, kLinkStats, nowMs);
-    link.statsDeadline = nowMs + link.options.statsWaitMs;
-    link.pending = kLinkSendStats;
-    return;
-  }
-  closeRound(link);
-  enter(link, kLinkHandOff, nowMs);   // the teardown is the owner's from here on
-  link.pending = kLinkSendNothing;
-}
-
 // The second round: a fresh scan identifier (so that a late event of the first is not taken for one of the second), and
 // the flags of a scan that has not run yet.
 inline void startRound2(Link &link, uint64_t nowMs)
@@ -713,6 +721,26 @@ inline void startRound2(Link &link, uint64_t nowMs)
   link.scanReason = 0;
   enter(link, kLinkScanStart, nowMs);
   link.pending = kLinkSendScan;
+}
+
+// After the scan: the radio's statistics, then the hand-off to the station (WifiSta.h), which joins on the same virtual device.
+// 復帰時に1チャンネルだけ調べて相手が見つからなければ、全チャンネルを走査する。
+inline void afterScan(Link &link, uint64_t nowMs)
+{
+  ScanRound &r = link.rounds[link.round < 2 ? link.round : 1];
+  if (!link.statsSilent && !r.stats.seen && link.step != kLinkStats) {
+    enter(link, kLinkStats, nowMs);
+    link.statsDeadline = nowMs + link.options.statsWaitMs;
+    link.pending = kLinkSendStats;
+    return;
+  }
+  closeRound(link);
+  if (!link.round && link.wakeProbe && (!link.wakeComplete || !link.options.wakeChannel(&link.scan))) {
+    startRound2(link, nowMs);
+    return;
+  }
+  enter(link, kLinkHandOff, nowMs);   // the teardown is the owner's from here on
+  link.pending = kLinkSendNothing;
 }
 
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
@@ -845,6 +873,7 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       return;
     }
     if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued)) {
+      if (link.wakeProbe && !link.round) link.wakeComplete = scanCompleted(ev);
       link.scanCompleted = true;
       link.scanReason = ev.reason;
       if (link.step != kLinkTeardown) afterScan(link, nowMs);   // the teardown may already be running (it asked it to stop)
@@ -1164,7 +1193,11 @@ inline int linkRun(Link &link, uint64_t nowMs)
   if (link.step == kLinkRxRings && link.pending == kLinkSendNothing && link.srngSent == kHttRings && link.ringSettle &&
       nowMs >= link.ringSettle) {
     link.ringSettle = 0;
-    startRound2(link, nowMs);
+    if (link.options.wakeChannel) {
+      link.rounds[0].ran = true;
+      enter(link, kLinkScanStart, nowMs);
+      link.pending = kLinkSendScan;
+    } else startRound2(link, nowMs);
     sendPending(link, nowMs);
     return link.step;
   }
