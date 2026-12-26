@@ -946,6 +946,24 @@ static void testCompressed()
   r.dpu.regs[pipe + kUbwcError] = 0x21;
   r.f.watch();
   CHECK(r.f.st.decodeErrors == 1 && r.dpu.rd(pipe + kUbwcError) == ubwc::kErrorClear && r.f.state == State::ready);
+  // 複数の系統が同時に失敗しても、値は系統別に残し、観測は1回と数える。
+  r.dpu.regs[pipe + kUbwcError] = 0x005d0001;
+  r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = 0x00ba0001;
+  r.dpu.regs[kMdp + kPipes[3].base + kUbwcError] = ubwc::kErrorClear | 7;
+  r.f.watch();
+  CHECK(r.hw.said("VIG0=005d0001 VIG1=00ba0001 VIG3=00000007") && !r.hw.said("00ff0001"));
+  CHECK(r.hw.count("compressed surface: decoder error") == 2 && r.f.st.decodeErrors == 2);
+  r.f.watch();
+  CHECK(r.f.st.decodeErrors == 2);
+  for (unsigned i = 3; i <= 9; ++i) {
+    r.dpu.regs[pipe + kUbwcError] = i;
+    r.f.watch();
+  }
+  CHECK(r.f.st.decodeErrors == 9 && r.hw.count("compressed surface: decoder error") == 8);
+  r.f.st.decodeErrors = 999;
+  r.dpu.regs[pipe + kUbwcError] = 0x42;
+  r.f.watch();
+  CHECK(r.hw.said("VIG0=00000042 (1000 so far)") && r.hw.count("compressed surface: decoder error") == 9);
   // Flags that cannot be this frame's, and a path that fetches by address.
   q = compressed();
   q.flagsRowBytes = 192;
