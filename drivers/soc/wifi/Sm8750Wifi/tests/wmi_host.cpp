@@ -1401,6 +1401,61 @@ static bool handOffHook(void *, uint32_t id, const uint8_t *, uint32_t, uint64_t
   return id == uint32_t(kWmiEvtVdevStartResp);   // the hook takes this one; everything else goes on to the ladder
 }
 
+static uint32_t probeFreq;
+static bool currentRequest;
+static uint32_t probeChannel(const ScanList *heard)
+{
+  if (!heard) return probeFreq;
+  return currentRequest && heard->count ? probeFreq : 0;
+}
+static void testWakeChannel()
+{
+  enum { Same, Moved, Changed, Forbidden, NoDomain, CreditWait, Stopped };
+  for (int which = Same; which <= Stopped; ++which) {
+    Host h;
+    CHECK(h.start());
+    probeFreq = which == Forbidden ? 5500 : which == Stopped ? 0 : 2437;
+    currentRequest = which != Changed;
+    h.firmware.sendBeacons = which != Moved;
+    h.firmware.sendReg = which != NoDomain;
+    LinkOptions o;
+    o.handOff = true;
+    o.wakeChannel = probeChannel;
+    if (which == NoDomain) o.regWaitMs = 60;
+    h.begin(o);
+    h.firmware.sendReady();
+    if (which == CreditWait) {
+      for (int i = 0; i < 400 && !h.link.ringSettle; ++i) h.turn();
+      CHECK(h.link.ringSettle && h.link.endpoint > 0);
+      if (!h.link.ringSettle || h.link.endpoint <= 0) continue;
+      while (h.now + 10 < h.link.ringSettle) h.turn();
+      auto &credits = h.link.htc.ep[h.link.endpoint].credits;
+      const auto old = credits;
+      credits = 0;
+      h.turn(15);
+      CHECK(h.link.pending == kLinkSendScan && !h.link.wakeProbe && !h.firmware.scansSeen);
+      probeFreq = 0;
+      credits = old;
+    }
+    CHECK(h.run() == kLinkHandOff);
+    const bool missed = which == Moved || which == Changed;
+    CHECK(h.firmware.srngSeen == kHttRings);
+    CHECK(h.firmware.scansSeen == (missed ? 2u : 1u));
+    CHECK(h.link.request.channelCount > 1 && h.link.request.channels[0] == 2412);
+    CHECK(h.link.wakeProbe == (missed || which == Same));
+    if (which == Same) {
+      CHECK(h.firmware.channelList.size() == 1 && h.firmware.channelList[0] == probeFreq);
+      CHECK(h.firmware.framesDelivered && h.link.rounds[0].completed && !h.link.rounds[1].ran);
+    } else {
+      CHECK(h.firmware.channelList.size() == h.link.request.channelCount);
+      if (missed) {
+        CHECK(h.link.rounds[0].completed && h.link.rounds[1].completed);
+        CHECK(h.firmware.scanIdSeen == kWmiScanId + 2);
+      }
+    }
+  }
+}
+
 static void testHandOff()
 {
   Host h;
@@ -2235,6 +2290,7 @@ int main()
   testReceiveBuffers();
   testOneBand();
   testHandOff();
+  testWakeChannel();
   testFaults();
   testExpire();
   testOffice();

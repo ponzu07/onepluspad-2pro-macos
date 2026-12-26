@@ -10,6 +10,7 @@
 #include "WifiNameScan.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
+#include "WifiWakeScan.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1665,8 +1666,208 @@ static void testLiveScans()
   }
 }
 
+static void testWakeMove()
+{
+  { // 完了直後に隠しSSIDへ変更。全帯域の受動走査と指名走査の識別子は別にする。
+    Model m;
+    m.networks();
+    m.list.count = 0;
+    m.hiddenAnswers = true;
+    m.deauthAfterUpMs = 100;
+    StaOptions o = fastOptions();
+    o.wakePartial = o.scanFirst = true;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.scans == 2 && m.sta.aid == 5);
+    CHECK(m.scanLog.size() == 2 && m.scanLog[0].passive && !m.scanLog[1].passive);
+  }
+  { // 最初の認証中に切断されても、完全な一覧を得るまでは別の要求で全帯域を調べる。
+    Model m;
+    m.networks();
+    m.answerAuth = false;
+    StaOptions o = fastOptions();
+    wakeScanOptions(o, true, 1);
+    m.begin(o);
+    for (int i = 0; i < 1000 && m.sta.step != kStaAuth; ++i) m.turn();
+    CHECK(m.sta.step == kStaAuth && !m.scans);
+    staStop(m.sta, m.now, 50);
+    CHECK(m.run() == kStaStopped && !m.sta.wakeScanComplete);
+    Model next;
+    next.networks();
+    next.deauthAfterUpMs = 100;
+    wakeScanOptions(o, !m.sta.wakeScanComplete, 2);
+    next.begin(o);
+    CHECK(next.run() == kStaDone && next.sta.wakeScanComplete && next.scans == 1);
+    CHECK(next.scanLog.size() == 1 && next.scanLog[0].passive && !next.scanLog[0].ssids);
+    StaOptions after = fastOptions();
+    wakeScanOptions(after, !next.sta.wakeScanComplete, 3);
+    CHECK(!after.wakePartial && !after.scanFirst);
+  }
+  enum { Moved, Refused, Gone, Stopped, Limited, Replaced };
+  for (int which = Moved; which <= Replaced; ++which) {
+    Model m;
+    m.networks();
+    m.list.entries[0] = m.list.entries[1];
+    m.list.count = 1;
+    if (which == Refused) m.authStatus = 17;
+    else m.silentAuth.emplace_back(kAp5, kAp5 + 6);
+    StaOptions o = fastOptions();
+    o.wakePartial = true;
+    o.scanFirst = which == Replaced;
+    if (which == Limited) o.maxCandidates = 1;
+    m.deauthAfterUpMs = 100;
+    m.begin(o);
+    for (int i = 0; i < 5000 && !m.scans && !staFinished(m.sta); ++i) {
+      m.turn();
+      if (which == Stopped && m.sta.nextCandidate) staStop(m.sta, m.now, 50);
+      if (which != Limited && which != Stopped) CHECK(staAppleAssociateResult(m.sta) == 0);
+    }
+    if (which == Limited || which == Stopped) {
+      CHECK(m.run() == kStaStopped && !m.scans);
+      continue;
+    }
+    CHECK(m.sta.step == kStaRescan && m.scans == 1 && m.scanLog.size() == 1);
+    if (m.scanLog.empty()) continue;
+    CHECK(m.scanLog[0].passive && !m.scanLog[0].ssids && m.scanLog[0].channels == m.chanList.count);
+    if (which == Gone) {
+      CHECK(m.run() == kStaStopped && m.sta.error == kStaErrNoAnswer && m.scans == 1);
+      CHECK(staAppleAssociateResult(m.sta) == 9);
+      WifiJoinRequest req;
+      req.accept(9, 0, 1);
+      req.consume(0);
+      CHECK(req.finish(9, staAppleAssociateResult(m.sta), m.now, 1));
+      CHECK(req.result(m.now) == 9);
+      continue;
+    }
+    m.authStatus = 0;
+    addToList(m.list, beacon(kAp24, kName, sizeof kName, true, false, kDot11CapEss | kDot11CapPrivacy), 2437, -45);
+    for (int i = 0; i < 5000 && !m.sta.vdevUp && !staFinished(m.sta); ++i) {
+      m.turn();
+      if (!m.sta.vdevUp) CHECK(staAppleAssociateResult(m.sta) == 0);
+    }
+    CHECK(m.run() == kStaDone && m.scans == 1 && m.startFreq == 2437);
+    CHECK(m.sta.candAt == 1 && !std::memcmp(m.upBssid, kAp24, 6));
+    CHECK(m.authFreqs.size() == (which == Refused ? 2 : o.frameTries + 1));
+  }
+}
+
+static void testWakeReplacement()
+{
+  Model m;
+  m.networks();
+  StaOptions first = fastOptions();
+  wakeScanOptions(first, true, 1);
+  m.begin(first);
+  for (int i = 0; i < 1000 && m.sta.step != kStaPeerData; ++i) m.turn();
+  CHECK(m.sta.step == kStaPeerData);
+  const auto last = m.sta.choice.net;
+  staStop(m.sta, m.now, 50);
+  WifiJoinRequest req;
+  req.accept(10, m.now, 1);
+  CHECK(!m.sta.peerDeleted);
+  const auto beforeDelete = req.generation;
+  CHECK(m.run() == kStaStopped && m.sta.peerDeleted && !m.sta.vdevStartSent);
+  CHECK(!wakeReplacement(m.sta, 9, 9, req, m.now).generation);
+  auto changed = [&] { return wakeReplacement(m.sta, 9, beforeDelete, req, m.now); };
+  const auto next = changed();
+  CHECK(next.generation == 10 && next.matches(10, m.sta.security, req, true));
+  CHECK(!next.matches(10, m.sta.security, req, false));
+  CHECK(!next.matches(10, Sm8750WifiSecOpen, req, true));
+  m.sta.peerMapped = false;
+  CHECK(!changed().generation);
+  m.sta.peerMapped = true;
+  m.sta.peerDeleted = false;
+  CHECK(!changed().generation);
+  m.sta.peerDeleted = m.sta.vdevStartSent = true;
+  CHECK(!changed().generation);
+  m.sta.vdevStartSent = false;
+  req.cancel();
+  CHECK(!changed().generation);
+  req.accept(11, m.now, 1);
+  CHECK(!changed().generation && !next.matches(11, m.sta.security, req, true));
+
+  enum { Same, DifferentName, DifferentMac, DifferentFreq, OffChannel, ProbeOnly, Stronger, OtherPreference, NoReply };
+  for (int which = Same; which <= NoReply; ++which) {
+    Model fresh;
+    fresh.networks();
+    fresh.deauthAfterUpMs = 100;
+    StaOptions o = fastOptions();
+    wakeScanOptions(o, true, 2);
+    fresh.begin(o);
+    ScanEntry prior = last;
+    fresh.sta.verifyWake = &prior;
+    if (which == DifferentName) prior.ssidRaw[0] ^= 1;
+    if (which == DifferentMac) prior.bssid[0] ^= 2;
+    if (which == DifferentFreq) ++prior.freq;
+    if (which == OtherPreference) staSetProfile(fresh.sta, kName, sizeof kName, next.security, kOther);
+    if (which == NoReply) fresh.answerAuth = false;
+    for (unsigned i = 0; i < fresh.list.count; ++i) {
+      auto &n = fresh.list.entries[i];
+      if (stadetail::sameMac(n.bssid, last.bssid)) {
+        if (which == OffChannel) ++n.heardFreq;
+        if (which == ProbeOnly) n.beacons = 0;
+      } else if (which == Stronger) {
+        n.freq = n.heardFreq = last.freq;
+        n.rssi = -10;
+      }
+    }
+    for (int i = 0; i < 2000 && !fresh.scans && !fresh.sta.vdevUp && !staFinished(fresh.sta); ++i) fresh.turn();
+    if (which == Same) CHECK(!fresh.scans && fresh.sta.vdevUp);
+    else CHECK(fresh.scans == 1 && fresh.scanLog[0].passive);
+  }
+}
+
+static void testWakeBss()
+{
+  ScanEntry last;
+  last.freq = last.heardFreq = 5180;
+  last.beacons = 1;
+  std::memcpy(last.bssid, kAp5, sizeof kAp5);
+  std::memcpy(last.ssidRaw, kName, sizeof kName);
+  last.ssidLength = sizeof kName;
+  ScanEntry now = last;
+  ScanList list;
+  list.entries = &now;
+  list.count = list.capacity = 1;
+  WifiJoinRequest req;
+  req.accept(9, 10, 1);
+  auto result = [&] { return wakeChannel(last, 9, req, true, 20, Sm8750WifiSecOpen, &list); };
+  CHECK(result() == 5180);
+  CHECK(!wakeChannel(last, 9, req, false, 20, Sm8750WifiSecOpen, &list));
+  CHECK(!wakeChannel(last, 9, req, true, 20, Sm8750WifiSecWpa2Psk, &list));
+  now.hidden = true;
+  CHECK(!result());
+  now = last;
+  now.security.rsn = true;
+  CHECK(!result());
+  now = last;
+  now.freq = 5200;
+  CHECK(!result());
+  now = last;
+  now.heardFreq = 5200;
+  CHECK(!result());
+  now = last;
+  now.bssid[5] ^= 1;
+  CHECK(!result());
+  now = last;
+  now.ssidRaw[1] ^= 1;
+  CHECK(!result());
+  now = last;
+  req.accept(10, 15, 1);
+  CHECK(!result());
+  req.accept(9, 15, 1);
+  req.consume(16);
+  CHECK(req.finish(9, 1, 18, 1));
+  CHECK(sameWakeJoin(req, 9) && !sameWakeJoin(req, 10));
+  req.cancel();
+  CHECK(!sameWakeJoin(req, 9));
+  CHECK(!result());
+}
+
 int main()
 {
+  testWakeBss();
+  testWakeReplacement();
+  testWakeMove();
   testUserStopCycles();
   testFrames();
   testAnswers();
