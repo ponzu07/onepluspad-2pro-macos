@@ -774,16 +774,25 @@ class Flipper {
   void noteDecodeErrors()
   {
     if (!current.flagsStride) return;
-    uint32_t bits = 0;
+    constexpr unsigned capacity = sizeof(path.pipe) / sizeof(path.pipe[0]);
+    uint32_t errors[capacity];
+    bool any = false;
     for (unsigned i = 0; i < path.count; ++i) {
       const uint64_t at = kMdp + kPipes[path.pipe[i].pipe].base + kUbwcError;
-      if (const uint32_t v = hw.rd(at) & ~ubwc::kErrorClear) {
-        bits |= v;
+      errors[i] = hw.rd(at) & ~ubwc::kErrorClear;
+      if (errors[i]) {
+        any = true;
         hw.wr(at, ubwc::kErrorClear);
       }
     }
-    if (bits && (++st.decodeErrors <= 8 || st.decodeErrors % 1000 == 0))
-      hw.note("compressed surface: decoder error %08x (%llu so far)", bits, (unsigned long long)st.decodeErrors);
+    if (!any || (++st.decodeErrors > 8 && st.decodeErrors % 1000 != 0)) return;
+    // 同時に失敗した系統の値を合成すると、どの系統にもないエラーを記録してしまう。
+    char list[capacity * sizeof(" VIG0=00000000")] = {};
+    size_t n = 0;
+    for (unsigned i = 0; i < path.count && n < sizeof list; ++i)
+      if (errors[i])
+        n += size_t(snprintf(list + n, sizeof list - n, " %s=%08x", kPipes[path.pipe[i].pipe].name, errors[i]));
+    hw.note("compressed surface: decoder error%s (%llu so far)", list, (unsigned long long)st.decodeErrors);
   }
   void noteLatchTimeout(const Latch &l, const char *what)
   {

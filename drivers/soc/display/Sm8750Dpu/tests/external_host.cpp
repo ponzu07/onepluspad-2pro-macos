@@ -341,6 +341,11 @@ static void testMode(const Sm8750DpuTiming &t, unsigned mixers)
     CHECK((p.dpu.shown[{0, 0}] == tiles.pages[0x40]));
   };
   compressed();
+  // 外部画面の系統名はDMA0から始まる。
+  for (unsigned i = 0; i < mixers; ++i) p.dpu.regs[kMdp + kPipes[output::kPipe[i]].base + kUbwcError] = i + 1;
+  p.out.watch();
+  CHECK(p.ext.said(mixers == 2 ? "DMA0=00000001 DMA1=00000002 (1 so far)" : "DMA0=00000001 (1 so far)"));
+  CHECK(p.out.st.decodeErrors == 1 && p.panel.st.decodeErrors == 0);
   q = outReq(&a, t, stride);
   CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.shows(a, stride));
   q.surface = q.memory = nullptr;   // nothing to show: black
