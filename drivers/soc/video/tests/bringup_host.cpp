@@ -163,7 +163,7 @@ struct Faults {
        branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
-       smmuNoBank = false, tlbStuck = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
+       smmuNoBank = false, tlbStuck = false, cameraOnResume = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
        releaseSmrStuck = false, faultIgnored = false;
   std::string scmFail;   // the secure call to refuse ("init", "memsetup", "auth", "mpvideovar", "shutdown", "remote0", "remote1")
 };
@@ -1075,6 +1075,7 @@ struct Model {
       fw.suspended = true;
     } else {
       fw.suspended = false;
+      if (f.cameraOnResume) mmLock_ = Sm8750MmTagCamera;
     }
     return call(s ? "remote1" : "remote0");
   }
@@ -2206,6 +2207,34 @@ static void testIdleClock()
 
 static void testResidentSleepResume()
 {
+  // 通電後の昇圧ができなくても、確認済みの周波数で続行する。利用中と次の再生での復帰を両方確認する。
+  for (bool lazy : {false, true}) {
+    Run x(6);
+    auto &b = *x.b;
+    auto &m = *x.m;
+    CHECK(x.go() == kOk);
+    Lease l;
+    CHECK(l.layout.initCodec(caps::CodecId::Avc, 2560, 1440, 8));
+    l.demand.mbpf = vload::mbpf(2560, 1440);
+    l.demand.fps = vload::kMaximumFps;
+    l.demand.decoder = true;
+    if (!lazy) {
+      CHECK(b.admit(l) == kOk && b.prepareResidentSession(l) == kOk);
+      CHECK(kVideoOpps[b.pst.oppIndex].coreMHz == 420);
+    }
+    CHECK(b.suspendResident() == kOk && b.residentCollapsed);
+    m.f.cameraOnResume = true;
+    if (lazy) {
+      CHECK(b.admit(l) == kOk && b.prepareResidentSession(l) == kOk && l.arena.cpu);
+    } else {
+      CHECK(b.resumeResident() == kOk);
+    }
+    CHECK(b.votes.mm.busy == 1 && !b.residentCollapsed && !b.failure && b.domainPowerReady());
+    CHECK(m.mxc == kMxcSvs && m.pllActiveL == kPllConfigL && !b.pst.pllDirty);
+    m.mmLock_ = 0;
+    CHECK(b.releaseResidentSession(l) == kOk && b.teardown() == kOk && m.allOff());
+    quiet(m, "resume with shared voltage lock held");
+  }
   // The sleep and wake the kernel performs at level 6 write no line on success: Linux logs the power sequence with
   // dev_dbg() and reports only what fails. The one line per event is setPowerState()'s, in Sm8750Video.cpp.
   {
