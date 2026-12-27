@@ -32,7 +32,7 @@ inline WakeReplacement wakeReplacement(const Sta &s, uint32_t first, uint32_t be
   return {next.generation, s.security};
 }
 
-inline bool sameWakeJoin(const WifiJoinRequest &request, uint32_t generation)
+inline bool sameSuccessfulJoin(const WifiJoinRequest &request, uint32_t generation)
 {
   return generation && request.generation == generation && request.consumed && request.terminal == 1;
 }

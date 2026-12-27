@@ -3055,7 +3055,7 @@ bool rearmJoin(uint32_t slept = 0)
   const bool again = gProfileSet && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
                      gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at);
   if (again) {
-    if (sameWakeJoin(gJoinRequest, slept)) wakeGeneration = slept;
+    if (sameSuccessfulJoin(gJoinRequest, slept)) wakeGeneration = slept;
     gJoinRequest.rearm(at);
   }
   IOLockUnlock(gProfileLock);
@@ -6603,9 +6603,13 @@ int level7(IOService *owner)
   }
   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
   gLink.hook = awdlOnlyHook;
-  if (!why && !stoppedOnRequest && !(notOurs && rejoinStep < kRejoins && rearmJoin())) {
-    note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
-    continue;
+  if (!why && !stoppedOnRequest) {
+    // 通信許可だけでは成功が確定しない。最後の再試行で成功した場合も上限を判定する前に回数を戻す。
+    if (sameSuccessfulJoin(joinRequest(), generation)) rejoinStep = 0;
+    if (!notOurs || rejoinStep >= kRejoins || !rearmJoin()) {
+      note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
+      continue;
+    }
   }
   // ---- the rejoin's decision: only an association that ended or a join that failed, never a stop, a dead chip, a dead link
   // or a missing profile

@@ -4,7 +4,7 @@
 // reorder queues' descriptors, the data interface's peer map, and the whole step machine against a model of the firmware and
 // an access point — the order of the commands, every field the firmware reads, the waits, the retries, the refusals, a
 // disconnect, a stop, and the teardown each time.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. sta_host.cpp -o /tmp/sta_host && /tmp/sta_host
+// 再接続判定の抽出とビルド手順はtests/host-tests.tomlのwifi-datapathを参照。
 #include "WifiProfile.h"
 #include "WifiApple80211.h"
 #include "WifiNameScan.h"
@@ -1824,14 +1824,74 @@ static void testWakeBss()
   req.accept(9, 15);
   req.consume(16);
   CHECK(req.finish(9, 1, 18));
-  CHECK(sameWakeJoin(req, 9) && !sameWakeJoin(req, 10));
+  CHECK(sameSuccessfulJoin(req, 9) && !sameSuccessfulJoin(req, 10));
   req.cancel();
-  CHECK(!sameWakeJoin(req, 9));
+  CHECK(!sameSuccessfulJoin(req, 9));
   CHECK(!result());
+}
+
+static void testRejoinLimit()
+{
+  enum { Success, Failed, EarlyDrop, OtherGeneration, UserStop, Enterprise, Queued };
+  const struct { unsigned attempt; int outcome; } cases[] = {
+    {1, Success}, {2, Success}, {3, Success}, {3, Failed}, {3, EarlyDrop}, {3, OtherGeneration},
+    {1, UserStop}, {1, Enterprise}, {1, Queued}
+  };
+  for (auto [attempt, outcome] : cases) {
+    sm8750_wifi_profile gProfile{};
+    gProfile.security = Sm8750WifiSecWpa2Psk;
+    WifiJoinRequest gJoinRequest;
+    WifiUserControl gUserControl;
+    Sta gSta;
+    uint32_t generation = 9, wakeGeneration = 0, rejoinStep = 0;
+    uint64_t now = 0;
+    bool locked = false, *gProfileLock = &locked;
+    const bool why = false, stoppedOnRequest = false, gProfileSet = true;
+    bool notOurs = true;
+    auto IOLockLock = [](bool *l) { CHECK(!*l); *l = true; };
+    auto IOLockUnlock = [](bool *l) { CHECK(*l); *l = false; };
+    auto nowMs = [&] { return now; };
+    auto joinRequest = [&] { return gJoinRequest; };
+    auto note = [](const char *) {};
+    auto rearmJoin = [&](uint32_t slept = 0) -> bool {
+#include "wifi-rearm.inc"
+    };
+    auto rejoin = [&]() -> uint32_t {
+      do {
+#include "wifi-rejoin.inc"
+        return waitMs;
+      } while (false);
+      return 0;
+    };
+    gJoinRequest.accept(generation, now);
+    const uint32_t waits[] = {2000, 5000, 10000};
+    for (unsigned i = 0; i < attempt; ++i) {
+      CHECK(gJoinRequest.canStart(now));
+      gJoinRequest.consume(now);
+      gSta.authorized = i == 0;
+      CHECK(gJoinRequest.finish(generation, i ? 2 : 1, now));
+      CHECK(rejoin() == waits[i]);
+      now += waits[i];
+    }
+    CHECK(gJoinRequest.canStart(now));
+    gJoinRequest.consume(now);
+    gSta.assocAnswered = gSta.vdevUp = gSta.authorized = outcome != Failed;
+    // 通信許可の直後、成功を記録する前に切断通知が届くことがある。
+    if (outcome == EarlyDrop) gSta.disconnect = kStaDiscBeaconMiss;
+    gJoinRequest.finish(generation, staAppleAssociateResult(gSta), now);
+    gJoinRequest.finish(generation, 2, now);
+    if (outcome == OtherGeneration) ++generation;
+    if (outcome == UserStop) { gUserControl.disconnect(); gJoinRequest.cancel(); notOurs = false; }
+    if (outcome == Enterprise) gProfile.security = Sm8750WifiSecWpa2Enterprise;
+    if (outcome == Queued) gJoinRequest.accept(generation + 1, now);
+    CHECK(rejoin() == (outcome == Success ? waits[0] : 0));
+    CHECK(!locked && !wakeGeneration && gJoinRequest.canStart(now) == (outcome == Success || outcome == Queued));
+  }
 }
 
 int main()
 {
+  testRejoinLimit();
   testWakeBss();
   testWakeReplacement();
   testWakeMove();
