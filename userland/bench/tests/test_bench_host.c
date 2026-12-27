@@ -289,8 +289,47 @@ static void test_pointer_moves_are_no_frames(void) {
     assert(s.pointer_updates == 24 && s.pointer_ms.n == 23 && approx(s.pointer_ms.max_v, 1000.0 / 120.0, 0.01));
 }
 
+static void test_flip_outcomes(void) {
+    ErhaiTraceEntry disp[] = {
+        {ms_to_ticks(1), kErhaiTraceSwapProgram, 1, 0, 10},
+        {ms_to_ticks(2), kErhaiTraceFlipRequest, 10, 0, 0},
+        {ms_to_ticks(3), kErhaiTraceFlipDone, 10, 7, 0}, /* メモリの準備失敗 */
+        {ms_to_ticks(4), kErhaiTraceShown, 10, 2, 0},
+    };
+    ErhaiTraceSummary s;
+    assert(erhaiTraceAnalyzeEntries(NULL, 0, 0, disp, 4, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.copied_frames == 1 && !s.flipped_frames);
+    assert(s.flip_completions == 1 && s.flip_refusals == 1);
+    assert(!s.flip_latch_ms.n && !s.dpu_latch_us.n);
+    assert(s.program_to_shown_ms.n == 1 && approx(s.program_to_shown_ms.mean, 3, 0.001));
+
+    ErhaiTraceEntry retry[] = {
+        disp[0], disp[1], disp[2],
+        {ms_to_ticks(5), kErhaiTraceFlipRequest, 10, 0, 0},
+        {ms_to_ticks(7), kErhaiTraceFlipDone, 10, 1u << 16, 1800},
+        {ms_to_ticks(8), kErhaiTraceShown, 10, 3, 0},
+    };
+    assert(erhaiTraceAnalyzeEntries(NULL, 0, 0, retry, 6, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.shown_frames == 1 && s.flipped_frames == 1);
+    assert(s.flip_completions == 2 && s.flip_refusals == 1);
+    assert(s.flip_latch_ms.n == 1 && approx(s.flip_latch_ms.mean, 2, 0.001));
+    assert(s.dpu_latch_us.n == 1 && s.dpu_latch_us.mean == 1800);
+
+    /* 記録の先頭が上書きされても、再提示と明示的な拒否を区別する。 */
+    ErhaiTraceEntry partial[] = {
+        {ms_to_ticks(2), kErhaiTraceFlipDone, 10, 0, 0},
+        {ms_to_ticks(3), kErhaiTraceFlipDone, 11, 1u << 16, 800},
+        {ms_to_ticks(4), kErhaiTraceShown, 11, 5, 0},
+        {ms_to_ticks(5), kErhaiTraceFlipDone, 12, 12, 0}, /* 一時停止 */
+    };
+    assert(erhaiTraceAnalyzeEntries(NULL, 0, 0, partial, 4, 1, kNumer, kDenom, 120, &s) == 0);
+    assert(s.flip_completions == 3 && s.flip_refusals == 1);
+    assert(!s.shown_frames && s.pointer_updates == 1 && !s.flip_latch_ms.n && !s.dpu_latch_us.n);
+}
+
 int main(void) {
     test_empty_ring_lengths();
+    test_flip_outcomes();
     test_pointer_moves_are_no_frames();
     test_display_fence_intervals();
     test_pipeline_decomposition();
