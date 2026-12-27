@@ -1830,6 +1830,54 @@ static void testWakeBss()
   CHECK(!result());
 }
 
+static void testWakeAfterChange()
+{
+  Model m;
+  addToList(m.list, beacon(kAp5, kName, sizeof kName, false, true, kDot11CapEss), 5200, -45);
+  m.begin(fastOptions(), true, Sm8750WifiSecOpen);
+  for (unsigned i = 0; i < 5000 && m.sta.step != kStaAssociated; ++i) m.turn();
+  CHECK(staAppleAssociateResult(m.sta) == 1);
+  enum { Channel, Bssid, Rearmed, Pending, Failed, Superseded, Duplicate, Unopened, Dropped };
+  for (int which = Channel; which <= Dropped; ++which) {
+    Sta gSta = m.sta;
+    ScanEntry gLastNet = gSta.choice.net;
+    if (which == Bssid) gLastNet.bssid[5] ^= 1;
+    else gLastNet.freq = gLastNet.heardFreq = 5180;
+    struct { bool opened; uint32_t sleepGeneration; } gPass{which != Unopened, 0};
+    const uint32_t generation = 10;
+    WifiJoinRequest gJoinRequest;
+    bool locked = false, *gProfileLock = &locked;
+    auto IOLockLock = [](bool *l) { CHECK(!*l); *l = true; };
+    auto IOLockUnlock = [](bool *l) { CHECK(*l); *l = false; };
+    auto note = [](const char *, uint32_t, uint32_t) {};
+    auto record = [&](uint32_t generation, uint32_t result, uint64_t now) {
+#include "wifi-record-join.inc"
+    };
+    gJoinRequest.accept(generation, 0);
+    gJoinRequest.consume(0);
+    if (which == Rearmed || which == Duplicate) {
+      CHECK(gJoinRequest.finish(generation, 1, 0));
+      if (which == Rearmed) { gJoinRequest.rearm(1); gJoinRequest.consume(1); }
+    }
+    if (which == Pending) gSta.authorized = false;
+    if (which == Failed) gSta.disconnect = kStaDiscBeaconMiss;
+    if (which == Superseded) gJoinRequest.accept(generation + 1, m.now);
+    record(generation, staAppleAssociateResult(gSta), m.now);
+    CHECK(!locked);
+    const bool changed = which == Channel || which == Bssid || which == Rearmed;
+    if (!changed && which != Dropped) CHECK(gLastNet.freq == 5180);
+    if (which == Dropped) gSta.disconnect = kStaDiscBeaconMiss;
+    const bool gLastNetValid = true;
+    const auto request = gJoinRequest;
+#include "wifi-sleep-join.inc"
+    const uint32_t wake = sameSuccessfulJoin(request, gPass.sleepGeneration) ? gPass.sleepGeneration : 0;
+    gJoinRequest.rearm(m.now);
+    const uint32_t expected = changed ? 5200 : 0;
+    CHECK(wakeChannel(gLastNet, wake, gJoinRequest, true, m.now, gSta.security, nullptr) == expected);
+    CHECK(wakeChannel(gLastNet, wake, gJoinRequest, true, m.now, gSta.security, &m.list) == expected);
+  }
+}
+
 static void testRejoinLimit()
 {
   enum { Success, Failed, EarlyDrop, OtherGeneration, UserStop, Enterprise, Queued };
@@ -1892,6 +1940,7 @@ static void testRejoinLimit()
 int main()
 {
   testRejoinLimit();
+  testWakeAfterChange();
   testWakeBss();
   testWakeReplacement();
   testWakeMove();

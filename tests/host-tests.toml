@@ -280,6 +280,9 @@ sed -n '/^bool rearmJoin(/,/^}$/p' "$wifi/Sm8750Wifi.cpp" | sed '1,2d;$d' > "$OU
 sed -n -e '/^  static const uint32_t kRejoinBackoffMs/,/^  constexpr uint32_t kRejoins/p' \
   -e '/^  if (!why && !stoppedOnRequest) {$/,/^  }$/p' \
   -e '/^    if (gSta.authorized) rejoinStep = /,/^    const uint32_t waitMs = /p' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-rejoin.inc"
+sed -n '/^void recordAppleJoin(/,/^}$/ { /^  /p; }' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-record-join.inc"
+sed -n '/^      if (generation && generation == request.generation && gSta.step == kStaAssociated/,/^        gPass.sleepGeneration = generation;/p' \
+  "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-sleep-join.inc"
 for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             drivers/soc/wifi/tests/he_assoc.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
