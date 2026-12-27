@@ -1000,19 +1000,24 @@ IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
   return sm8750power::kAckNow;
 }
 
-extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+static int waitFrame(GpuFrame *frame, const void *previous)
 {
   GpuDevice *device = GpuStarted();
   if (!device) return kIOReturnNotReady;
   GpuRun run{};
   IOReturn status = kIOReturnSuccess;
   for (const void *surface : frame->surfaces)
-    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run);
+    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run, previous);
   frame->fence = run.seq;
   frame->done = run.done;
   if (status == kIOReturnSuccess && run.done)
     adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
+}
+
+extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+{
+  return waitFrame(frame, nullptr);
 }
 
 // IOSurface.kext's exported members, as GpuUserClient.cpp takes a program's surfaces.
@@ -1060,7 +1065,12 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
 {
   // The readers of the GPU's frames (GpuFrame.h). The display is linked before this kext, so it finds the service by class and calls here.
   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
-    return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
+    if (param1) return waitFrame(static_cast<GpuFrame *>(param1), param2);
+    if (!param2) return kIOReturnBadArgument;
+    GpuDevice *device = GpuStarted();
+    if (!device) return kIOReturnNotReady;
+    device->releaseScanout(param2);
+    return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo(kGpuScaleFunction)) return scaleFrame(static_cast<const GpuScale *>(param1));
   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
