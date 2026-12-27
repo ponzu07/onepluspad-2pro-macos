@@ -4,10 +4,40 @@
 #include "WifiUserControl.h"
 #include "WifiApple80211.h"
 #include <cstdio>
+#include <initializer_list>
 using namespace sm8750wifi;
 using namespace sm8750wifi::a80211;
 static unsigned failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
+
+static void shutdownOwnership()
+{
+  for (bool began : {false, true}) {
+    WifiShutdown idle;
+    if (began) {
+      CHECK(idle.begin());
+      CHECK(!idle.begin());
+      CHECK(idle.leave());
+    }
+    CHECK(!idle.requested() && !idle.stopped());
+    CHECK(idle.request() == WifiShutdown::Idle);
+    CHECK(idle.requested() && !idle.stopped());
+    CHECK(!idle.begin() && idle.request() == WifiShutdown::Requested);
+    idle.complete();
+    CHECK(idle.request() == WifiShutdown::Stopped && idle.stopped() && !idle.begin());
+  }
+
+  WifiShutdown running;
+  CHECK(running.begin());
+  CHECK(running.request() == WifiShutdown::Running);
+  CHECK(!running.stopped() && running.requested());
+  CHECK(running.request() == WifiShutdown::Requested);
+  CHECK(!running.leave());
+  CHECK(!running.begin() && !running.stopped());
+  running.complete();
+  CHECK(running.stopped() && running.requested());
+  CHECK(running.request() == WifiShutdown::Stopped && !running.begin() && running.stopped());
+}
 
 static void radioCycles()
 {
@@ -63,6 +93,7 @@ static void rearm()
 
 int main()
 {
+  shutdownOwnership();
   radioCycles();
   rearm();
   WifiUserControl u;
