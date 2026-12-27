@@ -644,6 +644,10 @@ struct ErhaiBtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     if (scanTrans == ScanTrans::WaitDisable) {
+      if (status != 0x00u) {
+        completeSrsScanReply(ncmd, status);
+        return;
+      }
       leScanActive = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
@@ -658,7 +662,7 @@ struct ErhaiBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
+      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeSrsScanReply(ncmd, status);
     }
   }

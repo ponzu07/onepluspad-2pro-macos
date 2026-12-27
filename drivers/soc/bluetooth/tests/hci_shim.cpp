@@ -826,6 +826,43 @@ static void testPlacementNewAndPassiveBle50()
   shim->~ErhaiBtHciShim();
 }
 
+static void testRejectedScanDisable(const ErhaiBtHciShim &active, const std::vector<uint8_t> &start,
+                                    const std::vector<uint8_t> &stop)
+{
+  const std::vector<uint8_t> disable = {0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  const uint8_t rejected[][7] = {
+      {0x04, 0x0e, 0x04, 0x02, 0x42, 0x20, 0x0c},
+      {0x04, 0x0f, 0x04, 0x0c, 0x02, 0x42, 0x20},
+  };
+  for (const auto *request : {&start, &stop}) {
+    for (const auto &event : rejected) {
+      ErhaiBtHciShim shim = active;
+      Fifo txIn;
+      std::vector<std::vector<uint8_t>> toCtrl;
+      std::vector<uint8_t> toHost;
+      auto receive = [&](const uint8_t *p, size_t n) {
+        toHost.insert(toHost.end(), p, p + n);
+        return n;
+      };
+      txIn.push(request->data(), request->size());
+      drainAllTx(shim, txIn, toCtrl, toHost);
+      assert(toCtrl.size() == 1u && toCtrl[0] == disable);
+      toCtrl.clear();
+      assert(shim.forwardRealRx(event, sizeof(event), receive) == sizeof(event));
+      drainAllTx(shim, txIn, toCtrl, toHost);
+      assert(toCtrl.empty());
+      shim.drainRx(receive);
+      assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x02, 0xd0, 0xfd, 0x0c, 0x04, (*request)[5]}));
+      assert(shim.leScanActive);
+      assert(!shim.txPending());
+
+      txIn.push(start.data(), start.size());
+      drainAllTx(shim, txIn, toCtrl, toHost);
+      assert(toCtrl.size() == 1u && toCtrl[0] == disable);
+    }
+  }
+}
+
 static void testSrsAtomicScanTranslation()
 {
   ErhaiBtHciShim shim;
@@ -929,8 +966,13 @@ static void testSrsAtomicScanTranslation()
   toCtrl.clear();
 
   // 3. Dynamic reconfigure while leScanActive == true -> 3-step: 0x2042(0) -> 0x2041 -> 0x2042(1).
+  const std::vector<uint8_t> start = {
+      0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00};
+  const std::vector<uint8_t> stop = {
+      0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  testRejectedScanDisable(shim, start, stop);
   txIn.push({0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6});  // set random addr
-  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  txIn.push(start.data(), start.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 2u);
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
@@ -955,7 +997,7 @@ static void testSrsAtomicScanTranslation()
   assert(!shim.leScanActive && !shim.txPending());
 
   // 4. Stop scan (enable=0) -> single 0x2042(0) -> SRS reply status 0x00.
-  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  txIn.push(stop.data(), stop.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
@@ -1006,6 +1048,7 @@ static void testSrsAtomicScanTranslation()
   std::vector<uint8_t> mcStop(4 + 32, 0x00);
   mcStop[0] = 0x01u; mcStop[1] = 0xd0u; mcStop[2] = 0xfdu; mcStop[3] = 32u;
   mcStop[4 + 0] = 0x04u; mcStop[4 + 1] = 0x39u; mcStop[4 + 2] = 0x02u;
+  testRejectedScanDisable(shim, mcStart, mcStop);
   txIn.push(mcStop.data(), mcStop.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
