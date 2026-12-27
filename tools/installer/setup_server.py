@@ -535,7 +535,7 @@ class Server(tablet.Events):
         return self.mode != 'restore-android'
 
 
-def main():
+def main(server_type=Server):
     release = json.loads(RELEASE.read_text()) if RELEASE.is_file() else {}
     ui = subprocess.Popen([UI], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
@@ -543,7 +543,7 @@ def main():
         ui.stdin.write(line + '\n')
         ui.stdin.flush()
 
-    server = Server(send, release=release)
+    server = server_type(send, release=release)
     server.start()
     for line in ui.stdout:
         try:

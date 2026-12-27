@@ -389,6 +389,11 @@ static void device_row(lv_obj_t *card, const char *label, const char *value, uin
 static const char *change_text(const cJSON *m, char *out, size_t size)
 {
     const cJSON *change = cJSON_GetObjectItemCaseSensitive(m, "change");
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "installer_only"))) {
+        snprintf(out, size, "%s", lang ? "Installer only. Choose Install and update on next boot to update macOS."
+                                       : "仅切换安装环境。请在下次启动时选择安装与更新来更新macOS。");
+        return out;
+    }
     const char *from = jstr(change, "from"), *to = jstr(change, "to");
     char versions[96];
     if (!to)
@@ -426,7 +431,10 @@ static void build_welcome(const cJSON *m)
         snprintf(a, sizeof a, T(S_INSTALLED), jstr(installed, "version") ? jstr(installed, "version") : "",
                  layout_text(jstr(installed, "layout"), b, sizeof b));
         text(left, a, F44, C_MUTED, 0);
-        snprintf(a, sizeof a, T(S_THIS_RELEASE), version, macos);
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "installer_only")))
+            snprintf(a, sizeof a, "%s", version);
+        else
+            snprintf(a, sizeof a, T(S_THIS_RELEASE), version, macos);
         text(left, a, F44, C_MUTED, 0);
         box(left, 0, 0, 1, 40, -1, -1, 0, 0);
         const cJSON *it;
