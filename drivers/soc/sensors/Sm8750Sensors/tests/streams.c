@@ -638,6 +638,68 @@ static void hold_pose(float x, float y, float z, uint64_t ms)
     run(ms);
 }
 
+// 停止要求が送れない間に画面を戻す。同じ測定を続けても、消灯前の判定時間は引き継がない。
+static void test_accel_resume(int confirmed)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 1, 1, 1, 0);
+    if (confirmed) hold_pose(9.81f, 0, 0, 600);
+    hold_pose(0, 9.81f, 0, confirmed ? 400 : 200);
+    CHECK(out.edge == (confirmed ? PS_EDGE_LEFT : PS_EDGE_NONE));
+    const uint64_t seq = out.seq;
+    allow = 0;
+    conditions(0, 1, 0, 1, 0);
+    run(400);
+    CHECK(out.edge == PS_EDGE_NONE && out.seq == seq + confirmed);
+    CHECK(hub[SS_ACCEL].enabled && !hub[SS_ACCEL].disables);
+    conditions(0, 1, 1, 1, 0);
+    allow = 1;
+    run(SNO_HOLD_MS);
+    CHECK(out.edge == PS_EDGE_NONE && out.seq == seq + confirmed);
+    run(SNO_HOLD_MS);
+    CHECK(out.edge == PS_EDGE_LEFT && out.seq == seq + confirmed + 1);
+    CHECK(eng.accel.sessions == 1 && !hub[SS_ACCEL].disables);
+}
+
+static void test_accel_error(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 1, 1, 1, 0);
+    hold_pose(0, 9.81f, 0, 600);
+    CHECK(out.edge == PS_EDGE_LEFT);
+    const uint64_t seq = out.seq;
+    const HubEvent error = error_event(3);
+    report(SS_ACCEL, &kAccel, &error, 1);
+    CHECK(eng.accel.dirty && out.edge == PS_EDGE_NONE && out.seq == seq + 1);
+    // 古い測定が遅れて届いても、測定の再開まで向きを戻さない。
+    hold_pose(9.81f, 0, 0, 600);
+    CHECK(eng.ch[SS_ACCEL].dropped && out.edge == PS_EDGE_NONE && out.seq == seq + 1);
+    run(cfg.stream.retry_first_ms + 600);
+    CHECK(eng.accel.sessions == 2 && out.edge == PS_EDGE_TOP && out.seq == seq + 2);
+}
+
+static void test_light_replaced(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(1, 0, 1, 1, 0);
+    run(100);
+    CHECK(out.light_valid);
+    const uint64_t seq = out.seq;
+    const SscSuid other = {0x99, 0x98};
+    ss_sensor(&eng, SS_LIGHT, 1, &other, SSC_STREAM_ON_CHANGE, 0);
+    CHECK(closes[SS_LIGHT] == 1 && !eng.ch[SS_LIGHT].open);
+    CHECK(!out.light_valid && out.seq == seq + 1);
+}
+
 static void test_accel(void)
 {
     SsConfig cfg;
@@ -989,7 +1051,9 @@ static void test_service(void)
     CHECK(hub[1].enables == 3 && out.edge == PS_EDGE_TOP);
     // a new default sensor while streaming: the old client's port is closed (its request goes with it), a new port starts clean
     const SscSuid other = {0x99, 0x98};
+    const uint64_t seq_on_close = out.seq;
     ss_sensor(&eng, SS_ACCEL, 1, &other, SSC_STREAM_STREAMING, 0);
+    CHECK(out.edge == PS_EDGE_NONE && out.seq == seq_on_close + 1);
     CHECK(closes[SS_ACCEL] == 1 && !eng.ch[SS_ACCEL].open);
     hub[1].enabled = 0;
     hub[1].suid = other;
@@ -1058,6 +1122,10 @@ int main(int argc, char **argv)
     test_light_cycles();
     test_accel_gate_contract();
     test_accel();
+    test_accel_resume(0);
+    test_accel_resume(1);
+    test_accel_error();
+    test_light_replaced();
     test_accel_cover_acquisition();
     test_guard();
     test_sleep();
