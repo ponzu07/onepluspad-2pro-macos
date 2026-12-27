@@ -2188,6 +2188,17 @@ static void testPresentationContent()
     const Job second=p.swapJob(s, true,&c);
     CHECK(second.content==2);
     CHECK(p.forcedRefreshJob(&refresh) && refresh.content==second.content);
+    p.pending = true;
+    CHECK(p.replacesPendingBase(first.base));
+    CHECK(!p.replacesPendingBase(second.base) && !p.replacesPendingBase(nullptr));
+    SwapLayers cursor{};
+    cursor.mask = 2;
+    cursor.surface[1] = &cursor;
+    CHECK(p.swapJob(cursor, true, &c).kind == Job::kCursor && p.replacesPendingBase(first.base));
+    s.surface[0] = first.base;
+    CHECK(p.swapJob(s, true, &c).base == first.base && !p.replacesPendingBase(first.base));
+    p.swapDone(true);
+    CHECK(!p.replacesPendingBase(second.base));
 }
 
 static void testVsyncPacing()

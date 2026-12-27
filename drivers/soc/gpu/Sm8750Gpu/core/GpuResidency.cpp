@@ -271,19 +271,35 @@ IOReturn GpuDevice::waitMoment(const GpuMoment &moment,uint64_t deadline,GpuRun 
     if(!status && scheduler_.ran(moment,&last) && last.done>run->done)*run=last;
     return status;
 }
-IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *run)
+IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *run,const void *previous)
 {
     GpuMoment written;
     {
         GpuHeld held(lock_);
         const GpuSurface *s=surfaces_;
         while(s && s->surface!=surface && s->watch!=surface)s=s->next;
+        // 待機対象はすでに整列済み。これより後の書込みだけを止める。
+        if(previous)scanout_=previous;
         if(!s || !s->written.timeline)return kIOReturnSuccess;
         written=s->written;written.timeline->retain();
     }
     const IOReturn status=waitMoment(written,deadline,run);
     written.timeline->release();
     return status;
+}
+
+void GpuDevice::releaseScanout(const void *previous)
+{
+    bool resume=false;
+    {
+        GpuHeld held(lock_);
+        if(!previous || previous!=scanout_)return;
+        scanout_=nullptr;
+        scheduler_.eachPending([&](GpuJob *job) {
+            if(job->scanout) {job->scanout=false;resume=true;}
+        });
+    }
+    if(resume)drive();
 }
 
 /* ---- giving back */

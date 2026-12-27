@@ -5,6 +5,8 @@
 // What the reader of a frame (the display, the video encoder) waits for: the GPU's writes of the frame's surfaces. Sm8750Gpu's service
 // answers callPlatformFunction(kGpuFrameFunction, false, GpuFrame *) before it is read: kIOReturnSuccess, kIOReturnTimeout, or NotReady
 // and NotResponding when no GPU writes any more. A kext linked after Sm8750Gpu calls sm8750_gpu_frame_wait instead.
+// 内蔵画面は置換前の主画像を第2引数に渡し、表示処理後に第1引数を空にして同じ主画像を返す。
+// 呼出元はこの間、旧画像の参照を保持する。
 constexpr const char *kGpuFrameFunction = "sm8750-gpu-frame";
 
 struct GpuFrame {

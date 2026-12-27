@@ -323,6 +323,7 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
                 if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server);}
             }
             for(unsigned i=0;i<job->writes;++i) {
+                if(scanout_ && job->surface()[i]->surface==scanout_)job->scanout=true;
                 GpuMoment &written=job->surface()[i]->written;
                 job->queue->retain();
                 if(written.timeline)written.timeline->release();

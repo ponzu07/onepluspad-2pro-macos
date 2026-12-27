@@ -126,7 +126,8 @@ public:
 
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
-    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
+    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run,const void *previous=nullptr);
+    void releaseScanout(const void *previous);
 
     /* The fence interrupt. */
     void completed() {if(started_)scheduler_.complete();}
@@ -156,6 +157,7 @@ private:
      * and the space's. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
+    const void *scanout_=nullptr;
     A830Call *sweeper_=nullptr,*worker_=nullptr;
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;

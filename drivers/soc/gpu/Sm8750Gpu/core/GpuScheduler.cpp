@@ -58,7 +58,7 @@ bool GpuScheduler::runnable(GpuJob *job)
         const GpuMoment &moment=job->wait()[i];
         if(moment.timeline && !moment.timeline->before(moment.value,ring))return false;
     }
-    return true;
+    return job->skipped || !job->scanout;
 }
 
 IOReturn GpuScheduler::emit(GpuJob *job)

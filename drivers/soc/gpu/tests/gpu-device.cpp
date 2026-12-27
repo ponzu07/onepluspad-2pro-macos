@@ -315,6 +315,42 @@ static void surfaceOrder()
     CHECK((rig.ran==Tags{10,11,3,1,2,5,6}));
 }
 
+/* 置換待ちの旧画像を読む処理は通し、後発の書込みだけを反映まで止める。 */
+static void scanoutOrder(bool close)
+{
+    Rig rig;
+    Client display(rig,"server",true),other(rig);
+    Rig::surface(1,Page,{&display.task,&other.task});
+    Rig::surface(2,Page,{&display.task});
+    const auto before=display.import(1),after=display.import(2),shared=other.import(1);
+    const auto q=display.queue(),r=other.queue();
+    const auto *old=Rig::surfaces()[1].get(),*next=Rig::surfaces()[2].get();
+    GpuRun run{};
+    /* 先に整列した3件は、実行待ちのものも置換前に進める。 */
+    for(uint32_t tag=1;tag<=3;++tag)display.submit(q.handle,{{display.ib(tag)},{{before.handle,GpuSurfaceWrite,0}}});
+    CHECK(!rig.device.waitSurface(next,now(),&run,old));
+    display.submit(q.handle,{{display.ib(4)},{{before.handle,GpuSurfaceRead,0},{after.handle,GpuSurfaceWrite,0}}});
+    other.submit(r.handle,{{other.ib(5)},{{shared.handle,GpuSurfaceRead|GpuSurfaceWrite,0}}});
+    rig.run();
+    CHECK((rig.ran==Tags{1,2,3,4}));
+    CHECK(rig.device.waitSurface(old,now(),&run)==kIOReturnTimeout);
+    rig.device.releaseScanout(next);
+    rig.run();
+    CHECK(rig.ran.size()==4);
+    if(close) {
+        other.quit();
+        rig.run();
+        CHECK(!rig.device.waitSurface(old,now(),&run));
+    }
+    rig.device.releaseScanout(old);
+    rig.run();
+    CHECK((rig.ran==(close?Tags{1,2,3,4}:Tags{1,2,3,4,5})));
+    CHECK(!rig.device.waitSurface(old,now(),&run));
+    display.submit(q.handle,{{display.ib(6)},{{before.handle,GpuSurfaceWrite,0}}});
+    rig.run();
+    CHECK(rig.ran.back()==6);
+}
+
 /* A job that waits for what nobody promised holds nobody up, whatever it writes. */
 static void promises()
 {
@@ -1052,7 +1088,7 @@ int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
-    order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
+    order();surfaceOrder();scanoutOrder(false);scanoutOrder(true);promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recovery();recoveryOfBoth();lostWriters();asleep();recovering();refusals();clocks();switching();
     a830HostShutdown();
     if(!failures)std::puts("gpu device: ok");
