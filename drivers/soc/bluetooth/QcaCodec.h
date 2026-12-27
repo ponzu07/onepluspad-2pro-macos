@@ -344,9 +344,7 @@ inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSle
 // control on; the rampatch; 10 ms; the board id; the NVM (patched); SoC logging off; HCI_Reset; the build information; the address
 // (Read BD_ADDR against the NVM's default, then the unit's own when one was given, read back); HCI_Reset again; Read Local Version
 // and the address once more (it must survive the reset; written again once if it did not). Deliberate differences from Linux: the
-// first reset; the version read again at the new speed before the download (Linux does not check that the speed change took); a
-// board id read that fails ends the set-up only when the default NVM is missing too (Linux ignores that error entirely and falls
-// back to .bin, as this does).
+// first reset; the version read again at the new speed before the download (Linux does not check that the speed change took).
 struct SetupIo {
   void *ctx = nullptr;
   int (*send)(void *ctx, const uint8_t *bytes, size_t n) = nullptr;            // into the engine, whole; 0 or negative
@@ -557,6 +555,8 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
 
   s.announce(kStepBoardId, "the board id");
   e = s.command(cmdEdl(s.frame, sizeof s.frame, kEdlBoardId), kOpEdl, cc, o.commandMs);
+  // 応答がなければ既定のNVMを使えるが、要求の送信が途切れると次の命令がその続きになる。
+  if (e == kSetupTransport) return s.fail(kStepBoardId, e);
   r.boardIdRead = !e && parseBoardId(cc, r.boardId);
   if (!r.boardIdRead) r.boardId = 0;
 

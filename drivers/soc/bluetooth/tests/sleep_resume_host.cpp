@@ -33,6 +33,10 @@ struct SleepBoard {
   bool mActive = false, sActive = false;
   uint32_t txRemaining = 0, mIrq = 0, sIrq = 0;
   std::deque<uint32_t> txFifo;
+  std::vector<uint8_t> sent;
+  bool pauseAfterWord = false;
+  int pauseStep = 0;
+  uint64_t pausedAt = 0;
   std::deque<uint8_t> rxFifo, chipTx;
   static constexpr size_t kRxBytes = 64;
   std::deque<uint8_t> onCancel;
@@ -111,6 +115,7 @@ struct SleepBoard {
   }
   bool ctsOk() const
   {
+    if (pauseAfterWord && !sent.empty()) return false;
     if (reg(kUartTxTransCfg) & kUartCtsMask) return true;
     if (loopback()) return rfrReady();
     return chipReady() && pinIsEngine(24);
@@ -139,6 +144,7 @@ struct SleepBoard {
     }
     if (!pinIsEngine(26) || !chipReady() || hostBaud() != chip.chipBaud) return;
     chip.flow = !(reg(kUartTxTransCfg) & kUartCtsMask);
+    sent.push_back(b);
     chip.rxByte(b);
   }
   void tick()
@@ -401,19 +407,55 @@ static void testSleepModeSelection()
   CHECK(sleepMode(true, true, true, true, 0) == SleepMode::kQuiesce);
 }
 
-static void testFrameBegunBeforeSleepIsSentWhole()
+static void testSetupTxStall(int step, bool sleep)
+{
+  SleepBoard b;
+  b.pauseStep = step;
+  Hw hw = hwFor(b);
+  hw.step = [](void *c, int step, const char *) {
+    auto &board = *static_cast<SleepBoard *>(c);
+    if (step == board.pauseStep) {
+      board.sent.clear();
+      board.pausedAt = board.us;
+      board.pauseAfterWord = true;
+    }
+    if (step == kStepNvm) board.pauseAfterWord = false;  // CTSが戻れば誤って続行した送信が見える。
+  };
+  if (sleep) hw.cancelled = [](void *c) {
+    auto &board = *static_cast<SleepBoard *>(c);
+    return board.pausedAt && !board.sent.empty();
+  };
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, level4Options(), fwFor(b), gNvm, sizeof gNvm) == kBtSetup);
+  CHECK(gB.setup.step == -step && gB.setup.error == kSetupTransport);
+  CHECK(b.sent.size() == 4 && !gB.setup.nvm[0]);
+  CHECK(gB.port.txTimeouts == (sleep ? 0u : 1u));
+  if (sleep) CHECK(b.us == b.pausedAt);
+  CHECK(!b.powered && !b.mActive && !b.sActive && !gB.up && !gB.power.railsHeld);
+}
+
+static void testFrameBegunBeforeSleepIsSentWhole(uint8_t payload)
 {
   SleepBoard b;
   Hw hw = hwFor(b);
   gB = Bringup{};
   CHECK(bringUp(gB, hw, level4Options(), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
-  static unsigned polls;
-  polls = 0;
-  hw.cancelled = [](void *) { return polls++ != 0; };   // the sleep comes after the frame's first word
-  const uint8_t frame[3 + 251] = {0x01, 0x00, 0xfc, 250};
+  b.sent.clear();
+  b.pauseAfterWord = true;
+  hw.cancelled = [](void *c) { return !static_cast<SleepBoard *>(c)->sent.empty(); };
+  hw.udelay = [](void *c, unsigned us) {
+    auto &board = *static_cast<SleepBoard *>(c);
+    board.us += us;
+    board.pauseAfterWord = false;
+    board.tick();
+  };
+  std::vector<uint8_t> frame = {kH4Command, 0x00, 0xfc, payload};
+  for (unsigned i = 0; i < payload; ++i) frame.push_back(uint8_t(i));
   const uint64_t before = gB.port.txBytes;
-  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtOk && gB.port.txBytes == before + sizeof frame);
-  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtCancelled && gB.port.txBytes == before + sizeof frame);
+  CHECK(portSend(gB.port, frame.data(), frame.size(), 1000) == kBtOk);
+  CHECK(!b.pauseAfterWord && b.sent == frame && gB.port.txBytes == before + frame.size());
+  CHECK(portSend(gB.port, frame.data(), frame.size(), 1000) == kBtCancelled);
+  CHECK(b.sent == frame && gB.port.txBytes == before + frame.size());
 }
 
 static void testParkWithBlockedReader()
@@ -594,7 +636,11 @@ int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
-  testFrameBegunBeforeSleepIsSentWhole();
+  testSetupTxStall(kStepBoardId, false);
+  testSetupTxStall(kStepRampatch, true);   // FIFO満杯
+  testSetupTxStall(kStepBoardId, true);    // 送信完了待ち
+  testFrameBegunBeforeSleepIsSentWhole(250);   // FIFO満杯
+  testFrameBegunBeforeSleepIsSentWhole(1);     // 送信完了待ち
   testParkWithBlockedReader();
   testUartSuspendResumePreservesControllerAndState();
   if (failures) {
