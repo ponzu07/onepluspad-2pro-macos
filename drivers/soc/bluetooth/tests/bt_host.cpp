@@ -521,13 +521,19 @@ static void testSetup()
     SetupResult r;
     CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupNoFile && r.step == -kStepNvm);
   }
-  {
-    Sim s;   // the board id cannot be read: the default NVM
+  for (bool timeout : {false, true}) {
+    Sim s;
     stock(s);
-    s.noBoardId = true;
+    s.noBoardId = !timeout;
+    SetupIo io = simIo(s);
+    if (timeout) io.event = [](void *c, uint8_t *ev, size_t cap, unsigned) {
+      auto &chip = *static_cast<Sim *>(c);
+      if (chip.phase == Sim::kNvm && !chip.segments[Sim::kNvm]) chip.events.clear();
+      return chip.event(ev, cap);
+    };
     s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
     SetupResult r;
-    CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !strcmp(r.nvm, "gngbtnv20.bin"));
+    CHECK(qcaSetup(io, SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !strcmp(r.nvm, "gngbtnv20.bin"));
   }
   {
     Sim s;   // a hardware error in the middle of the rampatch (an ELF: the error is the reply to the last segment's wait)
