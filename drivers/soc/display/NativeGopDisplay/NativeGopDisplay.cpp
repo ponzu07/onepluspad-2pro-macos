@@ -680,7 +680,7 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     void findGpu();
-    IOReturn waitGpu(Job &job, uint32_t *fence);
+    IOReturn waitGpu(Job &job, uint32_t *fence, IOSurface *previous);
     void showCursor(Job &job);
     void presented(uint64_t content, bool latched, uint32_t what, uint64_t latchAbs);
     const OSSymbol *fDpuVsyncSymbol = nullptr;
@@ -1404,7 +1404,11 @@ bool NativeGopDisplay::clean_queue_gated()
         queued[count++] = at<uint32_t>(it, kSwapID);
     const bool obsolete = dropObsoleteSwaps_gated();
     if (!obsolete) {
-        dropNoOpSwaps_gated();
+        // IOMFBは完了済みの画像と比較する。反映待ちの主画像を置き換える要求は残す。
+        auto *head = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
+        if (!fFlipMode || isExternal() || !head || !(at<uint8_t>(head, kSwapLayers) & 1) ||
+            !fPipe.replacesPendingBase(at<IOSurface *>(head, kSwapMainSurface)))
+            dropNoOpSwaps_gated();
         dropAbortedSwaps_gated(false);
         dropDummySwaps_gated();
     }
@@ -2929,7 +2933,7 @@ void NativeGopDisplay::findGpu()
 
 // The copy thread: until the GPU wrote what the job reads, the pointer moving on meanwhile (showCursor). A refresh does not wait: the
 // frame it repeats was finished, or its retry comes at the next tick. fence: the frame's last job, 0 when unknown.
-IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
+IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence, IOSurface *previous)
 {
     IOService *service = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     if (!service)
@@ -2954,7 +2958,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
         if (moveCursor)
             frame.deadline = goprefresh::fenceDeadlineAbs(mach_absolute_time() + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE),
                                                           effectivePeriodAbs(), flushAbs);
-        status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
+        status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, previous, nullptr, nullptr);
         if (!moveCursor || status != kIOReturnTimeout)
             break;
         // Skip if preempted past the target vblank so dpuFlip doesn't block copyLoop for a whole extra period.
@@ -3065,7 +3069,13 @@ void NativeGopDisplay::copyLoop()
             }
         }
         uint32_t fence = 0;
-        const IOReturn gpu = waitGpu(job, &fence);
+        auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
+        const bool replacing = !isExternal() && job.kind == Job::kFull && base && fFlippedSurface && base != fFlippedSurface &&
+                               compressed(fFlippedSurface) && compressed(base);
+        IOSurface *previous = replacing ? fFlippedSurface : nullptr;
+        if (previous)
+            reinterpret_cast<OSObject *>(previous)->retain();
+        const IOReturn gpu = waitGpu(job, &fence, previous);
         const bool finished = gpu != kIOReturnTimeout, covered = gpu == kIOReturnSuccess;
         erhaiTrace(fTrace, kErhaiTraceFenceDone, uint32_t(job.content), fence,
                    (finished ? 1u : 0u) | (covered ? 2u : 0u) | (fence ? 4u : 0u) | (job.refresh ? 8u : 0u));
@@ -3075,6 +3085,12 @@ void NativeGopDisplay::copyLoop()
         runJob(job, finished, covered, fence, &flipped);
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
+        if (previous) {
+            // 待機の結果や反映の成否によらず解除する。残すと、旧画像に書く処理とその後続が止まったままになる。
+            if (IOService *gpuService = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE))
+                gpuService->callPlatformFunction(fGpuFrameSymbol, false, nullptr, previous, nullptr, nullptr);
+            reinterpret_cast<OSObject *>(previous)->release();
+        }
         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
         IOLockLock(fCopyLock);
         uint64_t done = 0;

@@ -1387,14 +1387,14 @@ IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
   return sm8750power::kAckNow;
 }
 
-extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+static int waitFrame(GpuFrame *frame, const void *previous)
 {
   GpuDevice *device = GpuStarted();
   if (!device) return kIOReturnNotReady;
   GpuRun run{};
   IOReturn status = kIOReturnSuccess;
   for (const void *surface : frame->surfaces)
-    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run);
+    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run, previous);
   frame->fence = run.seq;
   frame->done = run.done;
   if (status == kIOReturnSuccess && frame->wanted && run.done)
@@ -1402,12 +1402,22 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }
 
+extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+{
+  return waitFrame(frame, nullptr);
+}
+
 IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
 {
   // The readers of the GPU's frames (GpuFrame.h). The display is linked before this kext, so it finds the service by class and calls here.
   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
-    return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
+    if (param1) return waitFrame(static_cast<GpuFrame *>(param1), param2);
+    if (!param2) return kIOReturnBadArgument;
+    GpuDevice *device = GpuStarted();
+    if (!device) return kIOReturnNotReady;
+    device->releaseScanout(param2);
+    return kIOReturnSuccess;
   }
   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest

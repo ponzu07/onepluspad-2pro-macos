@@ -851,6 +851,9 @@ struct Pipeline {
   bool damage = false;      // native-gop-display-damage: a new frame's job takes its swap's dirty region
   bool afterOff = false;    // layer 0 was turned off since the last frame: the panel shows black, not the frame the region is about
 
+  // 最後に完了した画像に戻す要求も、次に表示する画像と異なれば変更になる。
+  bool replacesPendingBase(const void *next) const { return pending && next && next != layers.surface[0]; }
+
   void snapshot(Job &job) const
   {
     job.geometry = layers.geometry;
