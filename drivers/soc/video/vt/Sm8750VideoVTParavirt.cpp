@@ -251,24 +251,34 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     bool owned = checked.type == vtwire::cc("decs") || checked.type == vtwire::cc("encs");
     for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], checked.uuid, 16)) owned = true;
     if (!owned) { IOLog("Sm8750VideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
-    const uint32_t seq = droidvm_vtpv_messages;
-    droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
-    r.seq = seq;
-    r.pid = uint32_t(ownerPid);
-    r.length = uint32_t(length);
-    r.type = big32(bytes + 8);
-    r.flags = big32(bytes + 12);
-    memcpy(r.uuid, bytes + 16, sizeof r.uuid);
-    r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
-    memset(r.payload, 0, sizeof r.payload);
-    memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
-    captureMessage(bytes, uint32_t(length), 0);
-    droidvm_vtpv_messages = seq + 1;
     uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, r.surface_count) : -1;
+    unsigned idCount = 0;
+    while (idCount < count && idCount < MaxSurfaces && surfaces[idCount]) {
+        ids[idCount] = uint32_t(surfaces[idCount]);
+        ++idCount;
+    }
+
+    // 記録欄は接続間で共有する。処理にはこの要求で受け取った画像IDだけを渡す。
+    if (captureLock) {
+        IOLockLock(captureLock);
+        const uint32_t seq = droidvm_vtpv_messages;
+        droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
+        r.seq = seq;
+        r.pid = uint32_t(ownerPid);
+        r.length = uint32_t(length);
+        r.type = big32(bytes + 8);
+        r.flags = big32(bytes + 12);
+        memcpy(r.uuid, bytes + 16, sizeof r.uuid);
+        r.request = big64(bytes + 32);
+        r.surface_count = idCount;
+        memcpy(r.surfaces, ids, idCount * sizeof(ids[0]));
+        memset(r.payload, 0, sizeof r.payload);
+        memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+        droidvm_vtpv_messages = seq + 1;
+        IOLockUnlock(captureLock);
+    }
+    captureMessage(bytes, uint32_t(length), 0);
+    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, idCount) : -1;
     if (!host || rc)
         IOLog("Sm8750VideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?"host-transport-rejected":"host-closed",rc);
     IOFree(bytes, length);

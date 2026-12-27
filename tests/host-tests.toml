@@ -1635,6 +1635,15 @@ c++ -std=c++17 -O1 -Wall -Wextra \
   drivers/soc/video/tests/vt_enc_host_session.cpp drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp \
   -lpthread -o "$OUT/vt_enc_host_session"
 "$OUT/vt_enc_host_session"
+source=drivers/soc/video/vt/Sm8750VideoVTParavirt.cpp
+sed -n -e '/^constexpr uint32_t FirstSendBytes =/,/^uint64_t big64(/p' \
+  -e '/^struct droidvm_vtpv_record {/,/^};/p' "$source" > "$OUT/vt_record.inc"
+sed -n '/^IOReturn AppleVideoToolboxParavirtualizationUserClient::message(/,/^}/p' "$source" > "$OUT/vt_message.inc"
+c++ -std=c++17 -O1 -Wall -Wextra \
+  -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/include \
+  drivers/soc/video/tests/vt_transport_host.cpp -lpthread -o "$OUT/vt_transport_host"
+"$OUT/vt_transport_host"
 '''
 
 [[test]]
