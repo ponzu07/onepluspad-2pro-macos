@@ -1670,7 +1670,14 @@ extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index
   waitForPower();
   if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeEncOwner *o = encoder(sid);
-  return o ? o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo) : -22;
+  if (!o) return -22;
+  const int rc = o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo);
+  if (rc) return rc;
+  auto &d = o->lease.demand;
+  const uint64_t cycles = d.cycles();
+  d.queued(nowUs(), d.maxInput);
+  if (d.cycles() != cycles) (void)gBringup.retune();
+  return 0;
 }
 
 extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out)

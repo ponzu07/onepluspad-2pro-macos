@@ -27,15 +27,24 @@ struct Demand {
   uint32_t mbpf = 0, fps = 0, stage = 2;
   uint32_t maxInput = 0;      // the largest input queued: iris_scale_clocks' data_size
   bool decoder = false, measured = false;
-  uint32_t counted = 0;
+  uint32_t counted = 0, encodeFps = 0;
   uint64_t windowUs = 0;
   void queued(uint64_t nowUs, uint32_t largestInput)
   {
     maxInput = largestInput;
-    if (!decoder) return;
     if (!counted) windowUs = nowUs;
     ++counted;
-    if (nowUs - windowUs < kOneSecondUs) return;
+    const uint64_t elapsed = nowUs - windowUs;
+    if (elapsed < kOneSecondUs) return;
+    if (!decoder) {
+      // 変換は映像の再生速度より速く進む。送信成功の間隔からクロックだけを決め、
+      // 映像のfpsと新規受付に使う要求値は変えない。区間の最後の1枚は次の起点になる。
+      const uint64_t rate = (counted - 1u) * kOneSecondUs / elapsed;
+      encodeFps = rate > kMaximumFps ? kMaximumFps : uint32_t(rate);
+      windowUs = nowUs;
+      counted = 1;
+      return;
+    }
     fps = counted < kDefaultFps ? kDefaultFps : counted > kMaximumFps ? kMaximumFps : counted;
     measured = true;
     counted = 0;
@@ -46,7 +55,8 @@ struct Demand {
   // iris_vpu3x_vpu4x_calculate_frequency, in Hz.
   uint64_t cycles() const
   {
-    const uint64_t rate = fps, mbps = uint64_t(mbpf) * rate;
+    const uint64_t rate = encodeFps > fps ? encodeFps : fps;
+    const uint64_t mbps = uint64_t(mbpf) * rate;
     uint64_t vpp = mbps * kMbCyclesVpp / kPipes;
     const uint64_t fwVpp = rate * kMbCyclesFwVpp;
     vpp += vpp / 20 > fwVpp ? vpp / 20 : fwVpp;
