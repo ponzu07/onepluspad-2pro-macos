@@ -27,7 +27,7 @@ struct A830HangSnapshot {
     uint32_t rbbmStatus,rbbmStatus1,int0Status,cpRptr,cpWptr,cpIntGlobal,cpRlError[2];
     uint64_t ib1Base,ib2Base;
     uint32_t ib1Rem,ib2Rem;
-    /* A830RecoveryOps::snapshot: BR and BV pipes, SMMU CB0 and CB2 */
+    /* GX通電中はBRとBV、CX通電中はSMMUの2バンクを記録する。 */
     uint32_t pipeHwFault[2],pipeIntStatus[2],pipeStatus[2],pipeProtect[2];
     uint32_t smmuFsr[2];
     uint64_t smmuFar[2];
@@ -54,7 +54,7 @@ struct A830RecoveryOps {
     void (*irqRestore)(void *context);                                /* A830Irq: armcpu_spi_enable the storm-guarded lines */
     /* A830Cp: read a _PIPE register through CP_APERTURE_CNTL_HOST under the MMIO lock (aperture written back to 0). */
     IOReturn (*readPipe)(void *context,uint8_t pipe,uint32_t reg,uint32_t *value);
-    /* A830Cp/A830Smmu: per-pipe CP fault registers, CB0/CB2 FSR/FAR into the snapshot (may be null). */
+    /* 省略可。CX通電中はSMMUの障害情報を補い、通電状態にかかわらず記録を出す。 */
     void (*snapshot)(void *context,A830HangSnapshot *snapshot);
     /* The GPU stopped, no fence moves: which job is given up (blame: the job the GPU stood in can be at fault). Returns the jobs given
      * up; *replayed: those that run again after the gate opens. */
