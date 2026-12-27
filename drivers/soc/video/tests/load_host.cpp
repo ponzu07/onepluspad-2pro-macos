@@ -2,6 +2,7 @@
 // The core shared by its sessions: admission by summed macroblock load, the per-codec session limits of the capability table,
 // the clock that covers every session, the sessions' IDs, and the IOVA ranges each session's arena and zero-copy window take.
 #include <cstdio>
+#include <initializer_list>
 #include <cstdint>
 #include "VideoLoad.h"
 #include "VideoBringup.h"
@@ -136,6 +137,40 @@ static void sessionIdTests()
   CHECK(!refused && !shared && t.index(open) >= 0);
 }
 
+static void encodeClockTests()
+{
+  vload::Demand enc;
+  enc.mbpf = vload::mbpf(640, 360);
+  enc.maxInput = 640 * 384 * 3 / 2;
+  for (unsigned fps : {24u, 30u, 60u}) {
+    auto real = enc;
+    real.fps = fps;
+    const auto nominal = real.cycles();
+    for (unsigned i = 0; i <= 2 * fps; ++i)
+      real.queued(i * vload::kOneSecondUs / fps, enc.maxInput);
+    CHECK(real.cycles() == nominal);
+  }
+  enc.fps = 30;
+  const auto nominal = enc.cycles();
+  const auto budget = enc.admittedMbps();
+  vload::Demand dec = decoder(640, 360);
+  dec.fps = 140;
+  dec.measured = true;
+  vload::Budget b;
+  CHECK(b.add(&enc) && b.add(&dec));
+  for (unsigned i = 0; i < 140; ++i) enc.queued(i * vload::kOneSecondUs / 140, enc.maxInput);
+  CHECK(enc.cycles() == nominal && vload::oppFor(b.cycles()) == 0);
+  enc.queued(vload::kOneSecondUs, enc.maxInput);
+  // 140枚/秒、1枚368640バイトの生入力をステージ2で処理する。
+  CHECK(enc.cycles() == 216760320u && vload::oppFor(b.cycles()) == 1);
+  CHECK(enc.fps == 30 && enc.admittedMbps() == budget);
+  for (unsigned i = 1; i <= 500; ++i) enc.queued(vload::kOneSecondUs + i * 2000, enc.maxInput);
+  CHECK(enc.cycles() == 743178240u && enc.admittedMbps() == budget);
+  for (unsigned i = 1; i <= 60; ++i) enc.queued(2 * vload::kOneSecondUs + i * 1000, enc.maxInput);
+  enc.queued(5 * vload::kOneSecondUs, enc.maxInput);
+  CHECK(enc.cycles() == nominal && vload::oppFor(b.cycles()) == 0);
+}
+
 static void iovaTests()
 {
   // First fit in 2 MiB granules; a freed range is reused; a request larger than what is left is refused.
@@ -154,6 +189,7 @@ int main()
   rateTests();
   clockTests();
   sessionIdTests();
+  encodeClockTests();
   iovaTests();
   std::printf("Sm8750Video load host: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

@@ -1388,8 +1388,13 @@ extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index
   if (!gCoreLock) return -22;
   CoreHold hold;
   NativeEncOwner *o;
-  const int failed = gSessions.take(gEncoders, sid, o);
-  return failed ? failed : o->tx.submitInput(index, token, *frame);
+  if (const int failed = gSessions.take(gEncoders, sid, o)) return failed;
+  if (const int rc = o->tx.submitInput(index, token, *frame)) return rc;
+  auto &d = o->lease.demand;
+  const uint64_t cycles = d.cycles();
+  d.queued(nowUs(), d.maxInput);
+  if (d.cycles() != cycles) (void)gBringup.retune();
+  return 0;
 }
 
 extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
