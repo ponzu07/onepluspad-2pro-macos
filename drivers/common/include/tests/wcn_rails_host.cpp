@@ -149,6 +149,8 @@ struct Radio {
   std::mutex hold;
   uint32_t slept = 0;
   std::function<void(uint32_t)> onSleep;
+  std::function<void()> onRead;
+  std::function<void(uint32_t)> onReport;
   std::vector<Event> events;
   bool threaded = false;
   Sm8750WcnRailsOps ops{};
@@ -161,7 +163,9 @@ struct Radio {
       return r->model->vrm(r->rails.tag, res, cmds, n);
     };
     ops.pmic = [](void *c, uint16_t ppid, uint8_t *s, uint8_t *e, uint8_t *m, uint16_t *mv) {
-      return static_cast<Radio *>(c)->model->pmic(ppid, s, e, m, mv);
+      Radio *r = static_cast<Radio *>(c);
+      if (r->onRead) r->onRead();
+      return r->model->pmic(ppid, s, e, m, mv);
     };
     ops.pmic_type = [](void *c, uint16_t ppid, uint8_t *t) { return static_cast<Radio *>(c)->model->pmicType(ppid, t); };
     ops.sleep_ms = [](void *c, uint32_t ms) {
@@ -175,6 +179,7 @@ struct Radio {
     ops.report = [](void *c, uint32_t e, uint32_t a, uint32_t b) {
       Radio *r = static_cast<Radio *>(c);
       if (!r->threaded) r->events.push_back({e, a, b});
+      if (r->onReport) r->onReport(e);
     };
     rails.state = state;
     rails.lock = lock;
@@ -420,6 +425,91 @@ static void testLock()
   CHECK(sm8750_wcn_pmu_lock(&bt.rails, 0) == Sm8750WcnOk && bt.rails.lost == 1 && lock == Sm8750WcnTagWifi);
 }
 
+static void testPutOrder()
+{
+  for (unsigned first : {SM8750_WCN_BT, SM8750_WCN_WLAN}) {
+    const unsigned last = first == SM8750_WCN_BT ? SM8750_WCN_WLAN : SM8750_WCN_BT;
+    for (unsigned release : {0u, first, last}) {
+      Model m;
+      volatile uint32_t state = 0, lock = 0;
+      Radio bt(&m, &state, &lock, Sm8750WcnTagBt, false), wifi(&m, &state, &lock, Sm8750WcnTagWifi, true);
+      Radio &a = first == SM8750_WCN_BT ? bt : wifi, &b = first == SM8750_WCN_BT ? wifi : bt;
+      CHECK(sm8750_wcn_rails_get(&b.rails, last) == Sm8750WcnOk);
+      CHECK(sm8750_wcn_rails_get(&a.rails, first) == Sm8750WcnOk);
+      const uint32_t powered = state & ~SM8750_WCN_CLIENTS;
+      const uint32_t takes = a.rails.takes;
+      CHECK(sm8750_wcn_pmu_lock(&b.rails, 1) == Sm8750WcnOk);
+      if (release == first) {
+        a.onSleep = [&](uint32_t) {
+          CHECK(state == (powered | first | last) && lock == b.rails.tag);
+          CHECK(sm8750_wcn_pmu_lock(&b.rails, 0) == Sm8750WcnOk);
+        };
+      }
+      CHECK(sm8750_wcn_rails_put(&a.rails, first | (release == first ? unsigned(SM8750_WCN_RELEASE) : 0u)) == last);
+      CHECK(state == (powered | last) && a.rails.withdrawn == 0 && m.txs.size() == 4);
+      CHECK(a.rails.takes == takes + (release == first) && !a.rails.busy && !a.rails.holds);
+      if (release == first) {
+        CHECK(a.slept == 1 && a.saw(Sm8750WcnLockGot) && !lock);
+      } else {
+        CHECK(sm8750_wcn_rails_put(&a.rails, first) == last);
+        CHECK(a.rails.put_unbalanced == 1 && a.saw(Sm8750WcnRailsPutUnbalanced));
+        CHECK(!a.slept && !a.rails.contended && !a.rails.busy && a.rails.takes == takes);
+        CHECK(lock == b.rails.tag && b.rails.holds == 1 && state == (powered | last));
+      }
+      CHECK(sm8750_wcn_rails_put(&b.rails, last | (release == last ? unsigned(SM8750_WCN_RELEASE) : 0u)) == 0);
+      CHECK(state == (release == last ? 0u : powered) && m.txs.size() == (release == last ? 8u : 4u));
+      if (release != first) {
+        CHECK(lock == b.rails.tag && b.rails.holds == 1);
+        CHECK(sm8750_wcn_pmu_lock(&b.rails, 0) == Sm8750WcnOk);
+      }
+      CHECK(!lock && !b.rails.holds);
+    }
+  }
+}
+
+static void testPutDuringGet()
+{
+  enum { Verify, Revote, Rollback, Refused, Retained, AfterFailure };
+  for (auto path : {Verify, Revote, Rollback, Refused, Retained, AfterFailure}) {
+    Model m;
+    volatile uint32_t state = 0, lock = 0;
+    Radio bt(&m, &state, &lock, Sm8750WcnTagBt, false), wifi(&m, &state, &lock, Sm8750WcnTagWifi, true);
+    CHECK(sm8750_wcn_rails_get(&bt.rails, SM8750_WCN_BT) == Sm8750WcnOk);
+    const uint32_t added = state & SM8750_WCN_ADDED;
+    const uint32_t sent = 1u << 1;
+    bool put = false;
+    auto drop = [&] {
+      CHECK(!put && lock == Sm8750WcnTagWifi);
+      CHECK(state == (added | SM8750_WCN_BT | (path == AfterFailure ? 0u : SM8750_WCN_UP)));
+      CHECK(sm8750_wcn_rails_put(&bt.rails, SM8750_WCN_BT) == 0);
+      put = true;
+    };
+    if (path == Verify) {
+      wifi.onRead = [&] { if (!put) drop(); };
+    } else {
+      m.reg("ldof2").appsEnable = false;
+      if (path != Revote) m.reg("ldof2").lowerAfterVote = 1;
+      if (path == Retained) wifi.rails.retained_vote_fields = &sent;
+      wifi.onSleep = [&](uint32_t) {
+        if (path == Refused) m.failOn = "ldof2";
+        if (path != AfterFailure) drop();
+      };
+      // 通電済みの記録を消した後で返却した場合、失敗した側はすでに巻き戻しを見送っている。
+      if (path == AfterFailure) wifi.onReport = [&](uint32_t e) { if (e == Sm8750WcnRailsFailed) drop(); };
+    }
+    const int rc = sm8750_wcn_rails_get(&wifi.rails, SM8750_WCN_WLAN);
+    CHECK(put && !lock && !bt.rails.contended && !bt.rails.busy);
+    if (path == Verify || path == Revote) {
+      CHECK(rc == Sm8750WcnOk && state == (added | SM8750_WCN_UP | SM8750_WCN_WLAN));
+      CHECK(m.txs.size() == (path == Verify ? 4u : 5u));
+    } else {
+      CHECK(rc == Sm8750WcnRailDropped && m.reg("ldof2").enabled() == (path != Rollback));
+      CHECK(state == (path == Rollback ? added & ~(1u << (railIndex("ldof2") + SM8750_WCN_ADDED_SHIFT)) : added));
+      CHECK(m.txs.size() == (path == Rollback || path == Refused ? 6u : 5u));
+    }
+  }
+}
+
 static void testThreads()
 {
   Model m;
@@ -482,6 +572,8 @@ int main()
   testVoltageRules();
   testFaults();
   testLock();
+  testPutOrder();
+  testPutDuringGet();
   testTimedOutPutDuringGet();
   testThreads();
   if (failures) {
