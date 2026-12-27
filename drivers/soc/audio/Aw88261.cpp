@@ -151,6 +151,7 @@ bool tdmPins(bool enable) {
 }
 bool ampsProbe() {
     bool programmed=false;
+    identified=0;
     for(unsigned i=0;i<2;++i) {
         auto &b=buses[i];
         if(!mapPin(b.sda,erhai_i2c_pins[2*i])||!mapPin(b.scl,erhai_i2c_pins[2*i+1])) goto failed;
