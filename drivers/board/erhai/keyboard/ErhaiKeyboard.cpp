@@ -824,7 +824,7 @@ void frame(const uint8_t *f) {
             }
             if (devices[1] && erhaimt::shouldReleaseOnHeartbeat(devices[1]->pad.delivered, session.touchRxErr,
                                                                 session.lastTouchRx, session.lastRx))
-                releaseInput();
+                releaseTouch();
         }
         return;
     }
