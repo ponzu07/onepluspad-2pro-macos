@@ -192,14 +192,74 @@ constexpr bool gCoreLock = true;
 struct CoreHold { CoreHold() {} };
 struct {
   int quarantineReason = 0;
+  bool residentCollapsed = false;
+  unsigned users = 0;
+  unsigned leaseCount() const { return users; }
   unsigned returned = 0;
   void releaseExternalBufferInFlight(unsigned, int slot) { CHECK(slot == 0); ++returned; }
 } gBringup;
+bool gSystemSleeping;
+constexpr int THREAD_UNINT = 0;
+unsigned waits;
+void IOLockSleep(bool, bool *event, int)
+{
+  CHECK(event == &gSystemSleeping && gSystemSleeping);
+  // 初回の起床だけではまだ電源が戻っていない。
+  if (++waits >= 2) gSystemSleeping = gBringup.residentCollapsed = false;
+}
+#include "video-power-wait.inc"
 }
 #include "video-return.inc"
 
 static void frameReturnTests()
 {
+  // 出力を返す前に電源が切れた場合だけ、復帰を確認してから機器に再投入する。
+  for (bool asleep : {false, true}) {
+    for (bool collapsed : {false, true}) {
+      for (unsigned users : {0u, 1u}) {
+        for (int error : {kOk, kErrSmmu}) {
+          gSystemSleeping = asleep;
+          gBringup.residentCollapsed = collapsed;
+          gBringup.users = users;
+          gBringup.quarantineReason = error;
+          waits = 0;
+          CHECK(sm8750_video_native_raw_requeue(0, 0, 0, -1) == (error ? error : -22));
+          CHECK(waits == (asleep && collapsed && users && !error ? 2u : 0u));
+        }
+      }
+    }
+  }
+  gSystemSleeping = gBringup.residentCollapsed = true;
+  gBringup.users = 1;
+  gBringup.quarantineReason = 0;
+  waits = 0;
+  native::Frame empty;
+  empty.index = ~0u;
+  empty.noOutput = true;
+  CHECK(sm8750_video_native_frame_release_ext(0, &empty, 0, -1, true) == -22);
+  CHECK(!waits);
+  {
+    Fixture f;
+    f.start(1);
+    f.peer.output(1);
+    f.pump();
+    SelfTest<Peer>::OutputFrame out;
+    CHECK(f.tx.popOutput(out));
+    NativeOwner owner{f.tx};
+    activeOwner = &owner;
+    IOMemoryDescriptor md;
+    native::Frame frame;
+    frame.index = out.index;
+    frame.token = out.token;
+    owner.loanActive[out.index] = true;
+    owner.loans[out.index] = frame.memory = &md;
+    const auto sent = f.peer.ftbs;
+    CHECK(!sm8750_video_native_frame_release_ext(f.sid, &frame, 0, -1, false));
+    CHECK(!waits && !frame.hasFrame() && md.releases == 1 && f.peer.ftbs == sent);
+    activeOwner = nullptr;
+  }
+  gSystemSleeping = false;
+  gBringup = {};
   for (const int error : {kOk, kErrSmmu}) {
     for (bool direct : {false, true}) {
       Fixture f;
