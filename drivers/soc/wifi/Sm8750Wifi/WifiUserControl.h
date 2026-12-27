@@ -7,6 +7,32 @@
 #include <stdint.h>
 
 namespace sm8750wifi {
+// 接続が終わっても無線スレッドはまだ装置に触れる。停止要求と最後の操作を同じ値で直列化し、
+// 待ち時間が切れても停止担当を変更しない。通常の休止と復帰ではこの状態を変更しない。
+struct WifiShutdown {
+  enum State : uint32_t { Idle, Running, Requested, Stopped };
+  uint32_t state = Idle;
+
+  bool begin() {
+    uint32_t idle = Idle;
+    return __atomic_compare_exchange_n(&state, &idle, Running, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  bool leave() {
+    uint32_t running = Running;
+    return __atomic_compare_exchange_n(&state, &running, Idle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  State request() {
+    uint32_t old = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    while (old == Idle || old == Running) {
+      if (__atomic_compare_exchange_n(&state, &old, Requested, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    return State(old);
+  }
+  bool requested() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) >= Requested; }
+  bool stopped() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == Stopped; }
+  void complete() { __atomic_store_n(&state, Stopped, __ATOMIC_RELEASE); }
+};
+
 // Serialized with the profile store. Native control is sticky across radio
 // restarts, while every accepted SET20 grants exactly one station attempt.
 struct WifiJoinRequest {
