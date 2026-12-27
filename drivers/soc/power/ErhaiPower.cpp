@@ -23,6 +23,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <machine/machine_routines.h>
 
 namespace erhaipower {
 constexpr uint32_t pdUp = 0x1fffffff;
@@ -141,14 +142,16 @@ static uint64_t uptimeMs() {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000;
 }
-// Time asleep since the last call. uptimeMs() stands still meanwhile, so no deadline or time stamp moves.
+// XNUのkern/clock.cでは稼働時刻0を連続時刻に変換すると累積休止時間を得られる。変換中は割込み禁止。
 static uint64_t sleptMs() {
     static uint64_t seen;
-    const uint64_t awakeFor = mach_absolute_time();
+    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+    const uint64_t asleep = absolutetime_to_continuoustime(0);
+    ml_set_interrupts_enabled(enabled);
     uint64_t ns;
-    absolutetime_to_nanoseconds(mach_continuous_time() - awakeFor, &ns);
+    absolutetime_to_nanoseconds(asleep, &ns);
     const uint64_t total = ns / 1000000, slept = total - seen;
-    if (slept < 100) return 0;   // the clocks are read one after the other
+    if (slept < 100) return 0;   // 短い休止は合算し、UCSIの通信再開を早めない。
     seen = total;
     return slept;
 }
