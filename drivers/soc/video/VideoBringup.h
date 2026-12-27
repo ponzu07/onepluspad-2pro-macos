@@ -819,7 +819,8 @@ class Bringup {
   int prepareResidentSession(Lease &l)
   {
     if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !l.admitted) return kErrHfi;
-    if (residentCollapsed) {
+    const bool waking = residentCollapsed;
+    if (waking) {
       if (const int rc = resumeResident()) return rc;
     }
     if (!domainPowerReady()) return kErrHfi;
@@ -834,7 +835,7 @@ class Bringup {
     // Stage-1 arena PTE updates invalidate only this context bank (Linux arm_smmu_tlb_sync_context).
     if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;
     if (const int rc = checkFault()) return rc;
-    (void)retune();
+    if (!waking) (void)retune();
     return kOk;
   }
   int setOpp(unsigned opp)
@@ -1204,7 +1205,9 @@ class Bringup {
         return kErrSmmu;
       }
       residentCollapsed = false;
-      return retune();
+      // 昇圧に失敗したときはPLL変更前の240MHzで動作できる。復帰を失敗扱いにすると割り込みが再開しない。
+      const int tune = retune();
+      return tune == kErrRpmh ? kOk : tune;
     }
     quarantineReason = rc;
     return rc;
