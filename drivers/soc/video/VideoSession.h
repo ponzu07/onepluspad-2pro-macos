@@ -203,6 +203,7 @@ public:
     return true;
   }
   stream::Ledger ledger;
+  uint32_t inputSizes[stream::Inputs] = {};
   struct OutputFrame { uint64_t token = 0; unsigned index = 0; uint32_t bytes = 0; int zeroCopySlot = -1; };
   OutputFrame outputs[stream::Credits] = {};
   unsigned outputHead = 0, outputCount = 0;
@@ -881,6 +882,7 @@ public:
     memcpy(const_cast<uint8_t *>(layout.cpu) + input.off, accessUnit, accessUnitBytes);
     o.hw.barrier();
     if (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(token, 0)) return fail(kErrHfi);
+    inputSizes[0] = accessUnitBytes;
     ++r.etb;
     stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
     if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
@@ -930,6 +932,12 @@ public:
   int streamInput() const {
     return ledger.pending == stream::Credits ? -1 : ledger.freeInput();
   }
+  // iris_power.c:100-113。出力が先に届いても、入力枠が返るまでは復号負荷に含める。
+  uint32_t largestInput(uint32_t size) const {
+    for (unsigned i = 0; i < stream::Inputs; ++i)
+      if (ledger.inputOwned[i] && inputSizes[i] > size) size = inputSizes[i];
+    return size;
+  }
   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
     if (!rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
     const int index=streamInput();
@@ -937,6 +945,7 @@ public:
     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
+    inputSizes[index] = size;
     memcpy(const_cast<uint8_t *>(layout.cpu) + b.off, bytes, size);
     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     return buffer(b,false,size);

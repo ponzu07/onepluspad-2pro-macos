@@ -352,6 +352,41 @@ struct DecoderLoad {
   }
 };
 
+static void queuedSizeTests() {
+  // 640x360の負荷で、初回の枠と後続の枠のそれぞれに大きな入力を置く。
+  constexpr uint32_t large = 64 * 1024, small = 4 * 1024;
+  std::vector<uint8_t> bytes(large);
+  for (unsigned largeSlot : {0u, 1u}) {
+    Fixture f;
+    DecoderLoad load(f);
+    auto &d = load.lease.demand;
+    d.mbpf = vload::mbpf(640, 360);
+    d.stage = 1;
+    if (largeSlot) {
+      load.account(0, sizeof kAccessUnit);
+      f.start(1);f.peer.output(1);f.pump();f.releaseAll();
+    }
+    f.peer.autoEbd = false;
+    auto submit = [&](uint64_t token, uint32_t size) {
+      load.account(token * 1000, size);
+      if (f.tx.r.etb) CHECK(f.tx.streamSubmit(bytes.data(), size, token) == 0);
+      else CHECK(f.tx.nativeInput(f.sid, bytes.data(), size, token) && f.tx.transaction() == 0);
+    };
+    submit(2, large);
+    CHECK(d.cycles() == 396361728u && load.changes == 1);
+    submit(3, small);
+    f.peer.output(2);f.peer.ebd(1 - largeSlot);f.pump();f.releaseAll();
+    submit(4, small);
+    CHECK(d.maxInput == large && kVideoOpps[vload::oppFor(d.cycles())].coreMHz == 420 && load.changes == 1);
+    f.peer.ebd(largeSlot);f.pump();
+    submit(5, small);
+    CHECK(d.maxInput == small && kVideoOpps[vload::oppFor(d.cycles())].coreMHz == 240 && load.changes == 2);
+    CHECK(d.cycles() == 234999840u && !d.measured);
+    f.peer.ebd(0);f.peer.ebd(1);f.peer.output(3);f.peer.output(4);f.peer.output(5);
+    f.pump();f.releaseAll();f.close();
+  }
+}
+
 static void persistentTests() {
   Fixture f;
   DecoderLoad load(f);
@@ -362,11 +397,13 @@ static void persistentTests() {
   CHECK(f.peer.comvCounts==std::vector<uint32_t>({4,4})&&f.peer.comvSizes==std::vector<uint32_t>({172544,172544}));
   f.peer.autoEbd=false;
   const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+  // 4Kを119枚受理した1秒の末尾で、2枠とも入力の返却を待つ。
+  for (unsigned i=1;i<117;++i) d.queued(i * 8000, sizeof au);
+  load.account(117 * 8000, sizeof au);
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000002ull)==0);
+  load.account(118 * 8000, sizeof au);
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000003ull)==0);
   const auto etbs=f.tx.r.etb;
-  // 4Kを119枚受理した1秒の末尾で、2枠とも入力の返却を待つ。
-  for (unsigned i=1;i<119;++i) d.queued(i * 8000, sizeof au);
   const auto changes = load.changes;
   std::vector<uint8_t> next(sizeof kAccessUnit + 1, 0);
   for (unsigned i=0;i<120;++i) {
@@ -374,7 +411,7 @@ static void persistentTests() {
     CHECK(f.tx.streamSubmit(next.data(),unsigned(next.size()),0x100000004ull)==1);
   }
   CHECK(f.tx.r.etb==etbs && f.tx.ledger.pending==3);
-  CHECK(d.counted==119 && !d.measured && d.maxInput==sizeof kAccessUnit && d.windowUs==0);
+  CHECK(d.counted==119 && !d.measured && d.maxInput==sizeof au && d.windowUs==0);
   f.peer.output(0x100000003ull,4);f.peer.output(0x100000002ull,2);f.peer.output(0x100000001ull,1);f.pump();
   CHECK(f.tx.r.decoded==3&&f.tx.outputCount==3&&f.tx.r.ebd==1);
   DecSession<Peer>::OutputFrame a,b,c;
@@ -386,7 +423,7 @@ static void persistentTests() {
   // until their independent, timestamp-free EBDs are parsed.
   load.account(1000000, unsigned(next.size()));
   CHECK(f.tx.streamSubmit(next.data(),unsigned(next.size()),0x100000004ull)==1);
-  CHECK(d.counted==119 && !d.measured && load.changes==changes);
+  CHECK(d.counted==119 && !d.measured && d.maxInput==sizeof au && load.changes==changes);
   vload::Budget budget;
   vload::Demand other;
   other.mbpf = d.mbpf;
@@ -405,7 +442,7 @@ static void persistentTests() {
   f.peer.ebd(0);f.peer.ebd(1);f.pump();CHECK(f.tx.r.ebd==4&&f.tx.r.decoded==4);
   load.account(1009000, sizeof au);
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000005ull)==0);
-  CHECK(d.counted==1 && d.windowUs==1009000);
+  CHECK(d.counted==1 && d.windowUs==1009000 && d.maxInput==sizeof au);
   f.peer.output(0x100000005ull,2);f.peer.ebd(0);f.pump();f.releaseAll();
   CHECK(f.peer.opens==1&&f.peer.dpbs==4&&f.peer.settingsResume==1&&f.tx.r.psc==1);
   CHECK(f.tx.ledger.inputReuse>0&&f.tx.ledger.rawReuse>0&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
@@ -688,6 +725,7 @@ static void passiveHardwareTests() {
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
 int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
+  queuedSizeTests();
   stockReplyWindowTests();
   firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();

@@ -77,7 +77,7 @@ static void rateTests()
   d.queued(now + 100000, 2000);
   CHECK(d.measured && d.fps == 61 && d.maxInput == 2000 && d.counted == 0);
   for (unsigned i = 0; i < 3; ++i, now += 500000) d.queued(now + 2000000, 10);
-  CHECK(d.fps == vload::kDefaultFps);
+  CHECK(d.fps == vload::kDefaultFps && d.maxInput == 10);
 }
 
 static void clockTests()
