@@ -15,7 +15,7 @@
 // each user defined for itself would split):
 //   sm8750_wcn_rails_state   bits 7:0 the owners (SM8750_WCN_WLAN, SM8750_WCN_BT); bits 15:8 the rails whose enable this helper added
 //                           (they read disabled before its vote; bit 8 + the rail's index); bit 31 the rails are up (voted and read
-//                           back). Changed only with sm8750_wcn_pmu_owner held; read in any context.
+//                           back). 自分の利用ビットを消す場合だけ、ロックを持たずに変更できる。
 //   sm8750_wcn_pmu_owner     0 free, else the holder's tag (Sm8750WcnTagWifi "WIFI", Sm8750WcnTagBt "BTH1").
 //
 // The protocol (this file implements it; nothing else writes the words):
@@ -32,9 +32,8 @@
 //           none that was enabled now disabled, the PHY LDOs (one is the UFS PHY's PLL) never voted. Success sets bit 31, the
 //           added-enable bits and the client's bit; a failure adds no owner bit and, when no owner was there, withdraws the enables
 //           this attempt added. Idempotent per client.
-//   put     under the lock: the client's bit dropped. When no owner is left and the caller passes SM8750_WCN_RELEASE, the enables this
-//           helper added are withdrawn (enable 0 only; mode and voltage stay) and bit 31 cleared; otherwise the rails stay voted
-//           (Sm8750Wifi's rule: by default nothing is ever withdrawn). Returns the owners left.
+//   put     電源の維持にはロックが不要。解除を求めるときは先にロックを取り、返却後に利用者がいなければ追加分を解除する。
+//           ロックが取れなければ自分の利用ビットだけを消す。返す値は残った利用者のビット。
 //   owners  the word: owner bits and bit 31. Any context.
 //   rules   rails before any enable pin rises; raising an enable pin and every rail change happen with the lock held (lowering one's
 //           own pin needs none: it never hurts the other radio); a radio never touches the other's pin; SW_CTRL is read by both.
@@ -407,7 +406,7 @@ static inline int sm8750_wcn_rails_get(Sm8750WcnRails *r, unsigned client)
         unsigned bad = 0;
         r->step = Sm8750WcnStepVerify;
         if (sm8750_wcn_rails_verify(r, &bad)) {
-            // A peer that timed out in put can drop its bit even while we hold the lock.
+            // ロックを持っていても相手は自分の利用ビットを消せる。
             s = __atomic_or_fetch(r->state, client, __ATOMIC_ACQ_REL);
             r->verifies++;
             sm8750_wcn_report(r, Sm8750WcnRailsVerified, s, 0);
@@ -439,38 +438,34 @@ static inline int sm8750_wcn_rails_get(Sm8750WcnRails *r, unsigned client)
     return Sm8750WcnOk;
 }
 
-// Drops the client's ownership (flags: the client's bit, SM8750_WCN_RELEASE). Returns the owners left. Without the lock (busy past
-// the bound) only the owner bit is dropped, atomically, and nothing is withdrawn.
 static inline unsigned sm8750_wcn_rails_put(Sm8750WcnRails *r, unsigned flags)
 {
     const unsigned client = flags & SM8750_WCN_CLIENTS;
     if (!sm8750_wcn_valid(r) || !client) return 0;
     r->withdrawn = 0;
     r->puts++;
-    if (sm8750_wcn_pmu_lock(r, 1)) {
-        const uint32_t s = __atomic_and_fetch(r->state, ~(uint32_t)client, __ATOMIC_ACQ_REL);
-        return s & SM8750_WCN_CLIENTS;
-    }
-    const uint32_t before = sm8750_wcn_load(r->state);
+    const int release = flags & SM8750_WCN_RELEASE;
+    const int busy = release && sm8750_wcn_pmu_lock(r, 1);
+    // 相手はロックを待たずに返却できるため、残った利用者は自分のビットを消した時点で判定する。
+    const uint32_t before = __atomic_fetch_and(r->state, ~(uint32_t)client, __ATOMIC_ACQ_REL);
+    uint32_t after = before & ~(uint32_t)client;
+    if (busy) return after & SM8750_WCN_CLIENTS;
     if (!(before & client)) {
         r->put_unbalanced++;
         sm8750_wcn_report(r, Sm8750WcnRailsPutUnbalanced, client, before);
     }
-    const uint32_t s = sm8750_wcn_load(r->state) & ~(uint32_t)client;
-    uint32_t clear = client;
-    if (!(s & SM8750_WCN_CLIENTS) && (flags & SM8750_WCN_RELEASE) && (s & SM8750_WCN_ADDED)) {
+    if (release && !(after & SM8750_WCN_CLIENTS) && (after & SM8750_WCN_ADDED)) {
         r->step = Sm8750WcnStepRelease;
-        const uint32_t mask = (s & SM8750_WCN_ADDED) >> SM8750_WCN_ADDED_SHIFT;
+        const uint32_t mask = (after & SM8750_WCN_ADDED) >> SM8750_WCN_ADDED_SHIFT;
         r->withdrawn = sm8750_wcn_rails_withdraw(r, mask);
         // The rails are no longer known to be up: a later get votes again (and finds which ones still are). A withdrawal that did
         // not go through keeps its bit, for the next release.
         if (r->withdrawn)
-            clear |= SM8750_WCN_UP | (r->withdrawn << SM8750_WCN_ADDED_SHIFT);
+            after = __atomic_and_fetch(r->state, ~(SM8750_WCN_UP | (r->withdrawn << SM8750_WCN_ADDED_SHIFT)), __ATOMIC_ACQ_REL);
         if (r->withdrawn != mask) r->step = -Sm8750WcnStepRelease;
     }
-    const uint32_t after = __atomic_and_fetch(r->state, ~clear, __ATOMIC_ACQ_REL);
     sm8750_wcn_report(r, Sm8750WcnRailsPut, after, r->withdrawn);
-    sm8750_wcn_pmu_lock(r, 0);
+    if (release) sm8750_wcn_pmu_lock(r, 0);
     return after & SM8750_WCN_CLIENTS;
 }
 
