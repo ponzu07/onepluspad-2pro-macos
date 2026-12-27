@@ -1192,10 +1192,13 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
   CoreHold hold;
   NativeOwner *owner = decoder(sid);
   if (!owner || !owner->prepared || owner->error || size > owner->lease.layout.inputBytes()) return -22;
-  auto &d = owner->lease.demand;
-  const uint64_t cycles = d.cycles();
-  d.queued(nowUs(), size);
-  if (d.cycles() != cycles) (void)gBringup.retune();
+  // 枠が空くまで同じ入力が何度も届く。送信を見送るたびに負荷を増やすと、別の再生を誤って拒否する。
+  if (!owner->tx.r.etb || owner->tx.streamInput() >= 0) {
+    auto &d = owner->lease.demand;
+    const uint64_t cycles = d.cycles();
+    d.queued(nowUs(), size);
+    if (d.cycles() != cycles) (void)gBringup.retune();
+  }
   int rc = 0;
   if (!owner->tx.r.etb) {
     if (!owner->tx.nativeInput(sid, bytes, size, token, !shown)) return -22;
