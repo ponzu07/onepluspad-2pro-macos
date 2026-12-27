@@ -593,6 +593,8 @@ struct PanelState {   // the copy thread's
   Rect sinceFull;         // the bounding box of the frames' damage composed since the last whole composition (a refresh's area)
 };
 struct Plan {
+  // カーソルだけを反映した場合、予備の全画面コピーは実行していない。
+  bool presentedBase(bool flipped, bool copied) const { return flipped ? !cursorOnlyFlip : copied && full; }
   bool tryFlip = false;      // offer base (and/or hardware cursor) to the DPU first
   bool cursorOnlyFlip = false;  // flip mode: keep current flipped base and update/hide hardware cursor only
   unsigned count = 0;        // the rectangles to compose into the boot framebuffer (when not flipped)
@@ -756,9 +758,11 @@ inline bool refreshNeeded(uint32_t policy, bool covered, bool last)
 // What the copy thread does with a job. finished: the GPU wrote what the job reads (true without a GPU). A frame the GPU is still
 // drawing is never read: the previous composition stays, and the work loop retries on the next ticks.
 enum class Verdict : uint8_t {Draw, NotNeeded, Unfinished};
-inline Verdict verdict(const Job &job, bool finished, uint32_t policy, bool covered)
+inline Verdict verdict(const Job &job, bool finished, uint32_t policy, bool covered, bool retryPending = false)
 {
   if (!finished) return Verdict::Unfinished;
+  // 定期更新を止めていても、未表示の主画像は再提示する。
+  if (job.refresh && retryPending && job.frameAll) return Verdict::Draw;
   return job.refresh && !refreshNeeded(policy, covered, job.last) ? Verdict::NotNeeded : Verdict::Draw;
 }
 

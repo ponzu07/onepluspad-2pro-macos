@@ -1482,7 +1482,7 @@ private:
   void draw(bool retiredNow)
   {
     if (job.kind == Job::kFull && !job.refresh) frameCovered = retiredNow;
-    const Verdict v = verdict(job, retiredNow, cfg.policy, frameCovered);
+    const Verdict v = verdict(job, retiredNow, cfg.policy, frameCovered, unfinished);
     int64_t cost = 0;
     bool flipped = false;
     if (v == Verdict::NotNeeded) result.skippedRefresh++;
@@ -1534,7 +1534,7 @@ private:
           composeRows(plan, job, o, on, INT64_MAX);
           if (plan.damage && base) audit(plan, *base, on, job, o);
           commitJob(panelState, plan, false, on);
-          if (plan.full) unfinished = false;
+          if (plan.presentedBase(false, true)) unfinished = false;
         }
         if (plan.full) lastFull = now;
         if (!job.refresh && (plan.full || plan.damage)) result.copiedArea += planArea(plan);
@@ -1546,7 +1546,7 @@ private:
         if (plan.bootBack) flippedSurface = nullptr;
       } else {
         commitJob(panelState, plan, flipped, on);
-        if (flipped) unfinished = false;
+        if (plan.presentedBase(flipped, false)) unfinished = false;
       }
     }
     finishAt(now + cost, flipped);
@@ -1565,7 +1565,7 @@ private:
           abortedJob(panelState, refreshPlan, refreshOn);
         } else {
           commitJob(panelState, refreshPlan, false, refreshOn);
-          if (refreshPlan.full) unfinished = false;
+          if (refreshPlan.presentedBase(false, true)) unfinished = false;
         }
         refreshRunning = false;
       }
