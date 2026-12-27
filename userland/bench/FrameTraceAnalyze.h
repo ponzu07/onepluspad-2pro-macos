@@ -26,6 +26,8 @@ typedef struct ErhaiTraceSummary {
     uint64_t shown_frames;
     uint64_t flipped_frames;
     uint64_t copied_frames;
+    uint64_t flip_completions;
+    uint64_t flip_refusals;
     uint64_t long_frames;
     uint64_t pointer_updates;
     double long_frame_pct;
@@ -180,7 +182,7 @@ typedef struct ErhaiContentRec {
     uint64_t flip_req_t;
     uint64_t flip_done_t;
     uint32_t latch_us;
-    int has_submit, has_program, has_fence_done, has_flip_req, has_flip_done, has_latch_us;
+    int has_submit, has_program, has_fence_done, has_flip_req, has_latch_us;
 } ErhaiContentRec;
 
 // Analyze decoded GPU and display trace entries into a per-frame latency summary.
@@ -288,12 +290,15 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
             } else if (e->kind == kErhaiTraceFlipRequest && c) {
                 c->flip_req_t = e->t;
                 c->has_flip_req = 1;
-            } else if (e->kind == kErhaiTraceFlipDone && c) {
-                c->flip_done_t = e->t;
-                c->has_flip_done = 1;
-                if (e->b & (1u << 16)) {
+                c->has_latch_us = 0;
+            } else if (e->kind == kErhaiTraceFlipDone) {
+                /* 再試行で表示できた場合も、記録に残るすべての応答を数える。 */
+                ++out->flip_completions;
+                if (e->b & 0xffffu) ++out->flip_refusals;
+                if (c) {
+                    c->flip_done_t = e->t;
+                    c->has_latch_us = (e->b & (1u << 16)) != 0;
                     c->latch_us = e->c;
-                    c->has_latch_us = 1;
                 }
             } else if (e->kind == kErhaiTraceShown) {
                 if (e->b & 4u) {
@@ -318,10 +323,11 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                         erhaiVecPush(&v_fwait, erhaiTicksToMs(c->fence_done_t - c->program_t, numer, denom));
                     if (c->has_fence_done && c->has_flip_req && c->flip_req_t >= c->fence_done_t)
                         erhaiVecPush(&v_f2f, erhaiTicksToMs(c->flip_req_t - c->fence_done_t, numer, denom));
-                    if (c->has_flip_req && c->has_flip_done && c->flip_done_t >= c->flip_req_t)
-                        erhaiVecPush(&v_flip, erhaiTicksToMs(c->flip_done_t - c->flip_req_t, numer, denom));
-                    if (c->has_latch_us)
+                    if ((e->b & 1u) && c->has_latch_us) {
+                        if (c->has_flip_req && c->flip_done_t >= c->flip_req_t)
+                            erhaiVecPush(&v_flip, erhaiTicksToMs(c->flip_done_t - c->flip_req_t, numer, denom));
                         erhaiVecPush(&v_latch_us, (double)c->latch_us);
+                    }
                     if (e->t >= c->program_t)
                         erhaiVecPush(&v_p2s, erhaiTicksToMs(e->t - c->program_t, numer, denom));
                     if (c->has_submit && e->t >= c->submit_t)
@@ -405,6 +411,8 @@ static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary 
     fprintf(fp, "  \"duration_s\": %.6f, \"avg_fps\": %.3f,\n", s->duration_s, s->avg_fps);
     fprintf(fp, "  \"shown_frames\": %llu, \"flipped_frames\": %llu, \"copied_frames\": %llu,\n",
             (unsigned long long)s->shown_frames, (unsigned long long)s->flipped_frames, (unsigned long long)s->copied_frames);
+    fprintf(fp, "  \"flip_completions\": %llu, \"flip_refusals\": %llu,\n",
+            (unsigned long long)s->flip_completions, (unsigned long long)s->flip_refusals);
     fprintf(fp, "  \"long_frames\": %llu, \"long_frame_pct\": %.3f, \"long_frame_threshold_ms\": %.3f,\n",
             (unsigned long long)s->long_frames, s->long_frame_pct, s->long_frame_threshold_ms);
     fprintf(fp, "  \"pointer_updates\": %llu,\n", (unsigned long long)s->pointer_updates);
