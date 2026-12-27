@@ -369,7 +369,8 @@ static IOReturn hostScsiCheckResponse (const UfsSlot &slot, uint8_t lun, uint32_
   const uint8_t *rsp = slot.ucd + kRspOffset;
   *scsiStatus = (uint32_t (rsp[6]) << 8) | rsp[7];
   gRootDiagnostic.scsi = *scsiStatus;
-  gRootDiagnostic.residual = loadBe32 (rsp + 12);
+  const uint32_t residual = loadBe32 (rsp + 12);
+  gRootDiagnostic.residual = residual;
   unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
   if (length) {
     unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
@@ -381,7 +382,6 @@ static IOReturn hostScsiCheckResponse (const UfsSlot &slot, uint8_t lun, uint32_
       gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
   }
   // Response UPIU flags: bit 6 O (overflow), bit 5 U (underflow); the residual counts the bytes not transferred.
-  const uint32_t residual = gRootDiagnostic.residual;
   const bool shortAnswer = got && (rsp[1] & 0x60) == 0x20 && residual && residual <= dataBytes;
   if (!*scsiStatus && ((rsp[1] & 0x60) || residual) && !shortAnswer) return hostProtocolError (6);
   if (got) *got = shortAnswer ? dataBytes - residual : dataBytes;
