@@ -29,9 +29,9 @@ struct Demand {
   bool decoder = false, measured = false;
   uint32_t counted = 0;
   uint64_t windowUs = 0;
-  void queued(uint64_t nowUs, uint32_t bytes)
+  void queued(uint64_t nowUs, uint32_t largestInput)
   {
-    if (bytes > maxInput) maxInput = bytes;
+    maxInput = largestInput;
     if (!decoder) return;
     if (!counted) windowUs = nowUs;
     ++counted;
