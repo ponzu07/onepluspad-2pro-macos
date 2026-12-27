@@ -115,6 +115,8 @@ public:
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);
     /* Linux a8xx_preempt_start(), once per start of the CP and before any job: the ring's record, and a chance to leave. */
     IOReturn begin();
+    /* 休止中のCPがリングを切り替えるには、両スレッドの最後の命令が切替許可でなければならない。 */
+    IOReturn rest();
     /* A write to registers behind the GMU's AHB fence; dropped: the fence status bit that says it did not arrive. */
     IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped);
     /* While the CP runs this ring: its write pointer, unless it has that. */
