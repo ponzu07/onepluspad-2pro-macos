@@ -216,6 +216,7 @@ struct HostHw {
   Ram &ram;
   uint64_t now = 0, nextFrame = 8333;
   bool irq = true, deliver = true, irqDead = false;
+  bool deadlineFirst = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
   uint64_t vsyncAbs = 0, vsyncSeq = 0;
@@ -256,11 +257,15 @@ struct HostHw {
   template <class Fn>
   void withTlbLock(Fn &&fn) { fn(); }
   uint64_t nowUs() { return now; }
-  void tick()   // one frame start: the DPU, then the interrupt when live
+  void tick(bool deferIrq = false)
   {
     now = nextFrame;
     nextFrame += 8333;
     dpu.frame();
+    if (!deferIrq) interrupt();
+  }
+  void interrupt()
+  {
     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { wr(pa, v); });
       if (bits) {
@@ -296,7 +301,7 @@ struct HostHw {
     }
     const uint64_t target = now + us;
     while (nextFrame <= target) {
-      tick();
+      tick(deadlineFirst && nextFrame == target);
       if (gen != armed) {
         armed = gen;
         return true;

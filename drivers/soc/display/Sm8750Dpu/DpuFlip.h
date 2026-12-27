@@ -628,6 +628,10 @@ class Flipper {
     Latch l;
     const uint32_t mask = waitMask ? waitMask : path.flushMask;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
+    // 1周期をmsに切り上げ、割り込み待ちの粒度1msを加える。
+    // 外部表示で1Hz未満なら1周期が全体の上限を超えるため、未着とは判定できない。
+    const uint32_t hz = refresh();
+    const uint64_t slice = hz ? ((1000 + hz - 1) / hz + 1) * 1000 : limit;
     for (;;) {
       l.flush = hw.rd(path.flushPa());
       const uint64_t dt = hw.nowUs() - t0;
@@ -646,11 +650,11 @@ class Flipper {
       const bool live = hw.irqLive();
       const uint64_t before = hw.nowUs();
       ++l.slices;
-      const bool woke = hw.waitVsync(uint32_t(limit - dt < 10000 ? limit - dt : 10000));
+      const bool woke = hw.waitVsync(uint32_t(limit - dt < slice ? limit - dt : slice));
       if (woke) {
         ++l.irqs;
         hw.irqDelivered();
-      } else if (live && hw.nowUs() - before >= 10000 && (irqStatus() & intrEn & Out::kVsync)) {
+      } else if (live && hz && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync)) {
         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
       }
     }

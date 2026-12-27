@@ -165,7 +165,7 @@ struct ExternalHw : HostHw {
   {
     next += period;
     display().frame1();
-    if (!panel.irqLive() || !(dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return;
+    if (!deliver || !panel.irqLive() || !(dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return;
     const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); });
     CHECK(!(bits & ~(ExternalOutput::kVsync | ExternalOutput::kUnderrun)));
     sticky |= bits;
@@ -439,6 +439,19 @@ static void testVsync()
   CHECK(p.out.stop());
   activity();   // one that came late
   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
+  p.ext.next = p.hw.now + p.ext.period;
+  const Latch l = p.out.flushTo(Target{});
+  CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
+  // 1Hz未満で上限に達した瞬間に更新が来ても、1周期を待たずに未着扱いにしない。
+  CHECK(p.out.stop());
+  Sm8750DpuTiming slow = k1080p60;
+  slow.pixelKhz = 1000;
+  CHECK(p.out.start(slow, kExternalMixer));
+  p.ext.period = uint64_t(slow.htotal()) * slow.vtotal() * 1000 / slow.pixelKhz;
+  p.ext.next = p.hw.now + 84000;
+  p.ext.deliver = false;
+  const Latch edge = p.out.flushTo(Target{});
+  CHECK(edge.ok && edge.us == 84000 && edge.slices == 1 && edge.irqs == 0 && p.ext.misses == 0);
 }
 
 // The panel takes the same stores in the same order whether the output is on, off or on its way.

@@ -692,6 +692,7 @@ static void testSafety()
     Sm8750DpuFlipRequest q = req(&a);
     r.dpu.latchNever = true;
     CHECK(r.f.request(q) == kSm8750DpuFlipLatch && q.latched == 0 && r.f.state == State::ready);
+    CHECK(q.latchUs == 84000);
     CHECK(r.f.st.latchTimeouts == 1 && r.f.shared.smmuOn && a.refs == 1 && r.f.slots.pending == 0 && r.f.slots.shown < 0);
     CHECK(!r.hw.said("revert"));
     q = req(nullptr);   // the caller's copy: not latched either, not reported as shown
@@ -817,7 +818,7 @@ static void testIrq()
     q = req(i & 1 ? &a : &b);
     CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   }
-  CHECK(!r.hw.irqLive());
+  CHECK(!r.hw.irqLive() && r.hw.misses == 3);
   q = req(&a);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   // No frame start for 60 ms (a stalled timing engine, or a slower mode): no vsync is pending, so no interrupt was lost.
@@ -826,6 +827,28 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  for (const Mode &m : kModes) {
+    Rig w;
+    CHECK(w.ready());
+    w.f.mode = unsigned(&m - kModes);
+    const unsigned period = (1000000 + m.hz - 1) / m.hz;
+    w.hw.nextFrame = w.hw.now + period;
+    const Latch l = w.f.flushTo(Target{});
+    CHECK(l.ok && l.us == period && l.slices == 1 && l.irqs == 1 && w.hw.misses == 0);
+    if (m.hz != 90) continue;
+    // 更新と期限が重なったら、状態が立った後に待ちを先に終え、続いて割り込みを処理する。
+    w.hw.deadlineFirst = true;
+    w.f.vblankKeepFrames = 1;
+    for (unsigned limit : {kLatchTimeoutMs, 10u}) {
+      w.f.cfg.latchMs = limit;
+      w.hw.nextFrame = w.hw.now + 10000;
+      const uint64_t seq = w.hw.vsyncSeq;
+      const Latch edge = w.f.flushTo(Target{});
+      w.hw.interrupt();
+      CHECK(edge.ok && edge.us == 10000 && w.hw.vsyncSeq == seq + 1);
+      CHECK(w.hw.misses == 0);
+    }
+  }
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
