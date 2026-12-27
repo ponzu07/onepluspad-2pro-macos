@@ -35,6 +35,8 @@ struct SleepBoard {
   std::deque<uint32_t> txFifo;
   std::vector<uint8_t> sent;
   bool pauseAfterWord = false;
+  int pauseStep = 0;
+  uint64_t pausedAt = 0;
   std::deque<uint8_t> rxFifo, chipTx;
   static constexpr size_t kRxBytes = 64;
   Sim chip;
@@ -402,6 +404,33 @@ static void testSleepModeSelection()
   CHECK(sleepMode(true, true, true, true, 0) == SleepMode::kQuiesce);
 }
 
+static void testSetupTxStall(int step, bool sleep)
+{
+  SleepBoard b;
+  b.pauseStep = step;
+  Hw hw = hwFor(b);
+  hw.step = [](void *c, int step, const char *) {
+    auto &board = *static_cast<SleepBoard *>(c);
+    if (step == board.pauseStep) {
+      board.sent.clear();
+      board.pausedAt = board.us;
+      board.pauseAfterWord = true;
+    }
+    if (step == kStepNvm) board.pauseAfterWord = false;  // CTSが戻れば誤って続行した送信が見える。
+  };
+  if (sleep) hw.cancelled = [](void *c) {
+    auto &board = *static_cast<SleepBoard *>(c);
+    return board.pausedAt && !board.sent.empty();
+  };
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, level4Options(), fwFor(b), gNvm, sizeof gNvm) == kBtSetup);
+  CHECK(gB.setup.step == -step && gB.setup.error == kSetupTransport);
+  CHECK(b.sent.size() == 4 && !gB.setup.nvm[0]);
+  CHECK(gB.port.txTimeouts == (sleep ? 0u : 1u));
+  if (sleep) CHECK(b.us == b.pausedAt);
+  CHECK(!b.powered && !b.mActive && !b.sActive && !gB.up && !gB.power.railsHeld);
+}
+
 static void testFrameBegunBeforeSleepIsSentWhole(uint8_t payload)
 {
   SleepBoard b;
@@ -560,6 +589,9 @@ int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
+  testSetupTxStall(kStepBoardId, false);
+  testSetupTxStall(kStepRampatch, true);   // FIFO満杯
+  testSetupTxStall(kStepBoardId, true);    // 送信完了待ち
   testFrameBegunBeforeSleepIsSentWhole(250);   // FIFO満杯
   testFrameBegunBeforeSleepIsSentWhole(1);     // 送信完了待ち
   testUartSuspendResumePreservesControllerAndState();
