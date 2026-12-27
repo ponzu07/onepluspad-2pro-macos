@@ -1017,6 +1017,11 @@ static void switching()
     CHECK(rings.current()==High && rig.ran.back()==11);
     rig.ran.clear();
 
+    /* 一般処理が早く終わっても、次の一般処理には前の優先時間を引き継がない。 */
+    CHECK(!put(Low,22) && !put(High,23));
+    rig.run();
+    CHECK(done({23,22}) && !rings.failed() && rig.faults.empty());
+
     /* Writes the GMU's fence dropped are given again. */
     CHECK(!put(Low,29));
     rig.run();
