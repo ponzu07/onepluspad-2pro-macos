@@ -276,10 +276,13 @@ paths = ["drivers/soc/wifi/", "drivers/common/include/"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 wifi=drivers/soc/wifi/Sm8750Wifi
-sed -n '/^bool rearmJoin(/,/^}$/p' "$wifi/Sm8750Wifi.cpp" | sed '1,2d;$d' > "$OUT/wifi-rearm.inc"
+sed -n '/^uint32_t rearmJoin(/,/^}$/p' "$wifi/Sm8750Wifi.cpp" | sed '1,2d;$d' > "$OUT/wifi-rearm.inc"
 sed -n -e '/^  static const uint32_t kRejoinBackoffMs/,/^  constexpr uint32_t kRejoins/p' \
   -e '/^  if (!why && !stoppedOnRequest) {$/,/^  }$/p' \
   -e '/^    if (gSta.authorized) rejoinStep = /,/^    const uint32_t waitMs = /p' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-rejoin.inc"
+sed -n '/^__attribute__.*rejoinWait(/,/^}$/ { /^  const uint64_t until = /,/^  return nullptr;/p; }' \
+  "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-wait.inc"
+sed -n '/^void level8Follow(/,/^  const bool live = / { /^  /p; }' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-follow.inc"
 sed -n '/^void recordAppleJoin(/,/^}$/ { /^  /p; }' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-record-join.inc"
 sed -n '/^      if (generation && generation == request.generation && gSta.step == kStaAssociated/,/^        gPass.sleepGeneration = generation;/p' \
   "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-sleep-join.inc"

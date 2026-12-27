@@ -1878,12 +1878,96 @@ static void testWakeAfterChange()
   }
 }
 
+static void testRejoinWait()
+{
+  enum { Same, Before, During, Grace, Cancelled, Expired, Consumed, Stop, UserStop, NoDataPath };
+  for (int which = Same; which <= NoDataPath; ++which) {
+    const uint64_t start = 30000;
+    uint64_t time = start, stopRequestedAt = 0;
+    bool stoppedOnRequest = false, gChipDead = false;
+    unsigned reads = 0, gStopRequested = 0;
+    const uint32_t waitMs = 10000;
+    struct { bool on, live; unsigned saeArmedGeneration; } gL8{which != NoDataPath, which == Grace, 0};
+    WifiUserControl gUserControl;
+    WifiJoinRequest state;
+    state.accept(5, time);
+    state.consume(time);
+    CHECK(state.finish(5, 2, time));
+    state.rearm(time);
+    const uint32_t rearmedGeneration = state.generation;
+    CHECK(rearmedGeneration == 5);
+    if (which != Same && which != During) state.accept(6, time);
+    if (which == Cancelled) state.cancel();
+    if (which == Expired) state.accept(6, time - WifiJoinRequest::kAcceptTimeoutMs);
+    if (which == Consumed) state.consume(time);
+    if (which == Stop) gStopRequested = 1;
+    if (which == UserStop) gUserControl.disconnect();
+
+    auto joinRequest = [&] { ++reads; return state; };
+    bool stationUp = false;
+    auto stationLinkLive = [&] { return stationUp; };
+    auto follow = [&](uint64_t now) {
+      const uint32_t gStaProfileGeneration = state.generation;
+#include "wifi-follow.inc"
+      CHECK(live == stationUp);
+    };
+    auto level8Turn = [&](uint64_t now) {
+      if (!gL8.on) return;
+      follow(now);
+      follow(now);
+      if (now >= start + 500) gL8.live = false;
+    };
+    auto nowMs = [&] { return time; };
+    auto turnMark = nowMs;
+    struct { unsigned now() const { return 1; } } gWork;
+    enum class AwdlState { Off };
+    struct Bridge { AwdlState state; void beginShutdown(uint64_t, unsigned) {} } *gAwdlBridge = nullptr;
+    enum { kLinkStarted, kLinkStopped };
+    struct { int step = kLinkStarted, error = 0; } gLink;
+    auto linkRun = [](auto &, uint64_t) {};
+    auto linkErrorName = [](int) { return "stopped"; };
+    int owner = 0, gMhiIo = 0;
+    struct { int bhi = 0; } gBoot;
+    struct Health { bool dead() { return false; } };
+    auto mhiHealth = [](int, int) { return Health{}; };
+    auto countryTurn = [](int, uint64_t, bool) {};
+    auto liveScanTurn = countryTurn;
+    auto turnSleep = [&](unsigned, uint64_t, uint64_t) {
+      time += 100;
+      if (which == During && time == start + 1000) state.accept(6, time);
+    };
+    auto wait = [&]() -> const char * {
+#include "wifi-wait.inc"
+    };
+    CHECK(!wait() && !gChipDead);
+    CHECK(stoppedOnRequest == (which == Stop));
+    CHECK(stopRequestedAt == (which == Stop ? start : 0));
+    if (which == Before || which == Stop || which == UserStop) CHECK(time == start);
+    else if (which == During) CHECK(time == start + 1000);
+    else if (which == Grace) CHECK(time == start + 600 && !gL8.live);
+    else CHECK(time == start + waitMs);
+    if (which == Same) CHECK(reads == waitMs / 100);
+    if (which == NoDataPath || which == Stop || which == UserStop) CHECK(!reads);
+    if (which == Grace) CHECK(reads == 2 * 6 + 1);
+    if (which == Same) {
+      reads = 0;
+      state.consume(time);
+      stationUp = true;
+      follow(time);
+      stationUp = false;
+      gL8.saeArmedGeneration = 1;
+      follow(time);
+      CHECK(reads == 2);
+    }
+  }
+}
+
 static void testRejoinLimit()
 {
-  enum { Success, Failed, EarlyDrop, OtherGeneration, UserStop, Enterprise, Queued };
+  enum { Success, Failed, EarlyDrop, OtherGeneration, UserStop, Enterprise, Queued, Unstarted };
   const struct { unsigned attempt; int outcome; } cases[] = {
     {1, Success}, {2, Success}, {3, Success}, {3, Failed}, {3, EarlyDrop}, {3, OtherGeneration},
-    {1, UserStop}, {1, Enterprise}, {1, Queued}
+    {1, UserStop}, {1, Enterprise}, {1, Queued}, {1, Unstarted}
   };
   for (auto [attempt, outcome] : cases) {
     sm8750_wifi_profile gProfile{};
@@ -1901,12 +1985,14 @@ static void testRejoinLimit()
     auto nowMs = [&] { return now; };
     auto joinRequest = [&] { return gJoinRequest; };
     auto note = [](const char *) {};
-    auto rearmJoin = [&](uint32_t slept = 0) -> bool {
+    auto rearmJoin = [&](uint32_t slept = 0) -> uint32_t {
 #include "wifi-rearm.inc"
     };
     auto rejoin = [&]() -> uint32_t {
+      uint32_t rearmedGeneration = 0;
       do {
 #include "wifi-rejoin.inc"
+        CHECK(rearmedGeneration == gJoinRequest.generation);
         return waitMs;
       } while (false);
       return 0;
@@ -1922,6 +2008,14 @@ static void testRejoinLimit()
       now += waits[i];
     }
     CHECK(gJoinRequest.canStart(now));
+    if (outcome == Unstarted) {
+      generation = 0;
+      gSta.authorized = false;
+      now += WifiJoinRequest::kAcceptTimeoutMs;
+      CHECK(rejoin() == waits[1]);
+      CHECK(!locked && gJoinRequest.canStart(now));
+      continue;
+    }
     gJoinRequest.consume(now);
     gSta.assocAnswered = gSta.vdevUp = gSta.authorized = outcome != Failed;
     // 通信許可の直後、成功を記録する前に切断通知が届くことがある。
@@ -1940,6 +2034,7 @@ static void testRejoinLimit()
 int main()
 {
   testRejoinLimit();
+  testRejoinWait();
   testWakeAfterChange();
   testWakeBss();
   testWakeReplacement();
