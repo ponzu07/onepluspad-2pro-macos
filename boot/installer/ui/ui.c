@@ -438,6 +438,11 @@ static void device_row(lv_obj_t *card, const char *label, const char *value, uin
 static const char *change_text(const cJSON *m, char *out, size_t size)
 {
     const cJSON *change = cJSON_GetObjectItemCaseSensitive(m, "change");
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "installer_only"))) {
+        snprintf(out, size, "%s", lang ? "Installer only. Choose Install and update on next boot to update macOS."
+                                       : "仅切换安装环境。请在下次启动时选择安装与更新来更新macOS。");
+        return out;
+    }
     const char *from = jstr(change, "from"), *to = jstr(change, "to");
     char versions[96];
     if (!to)
@@ -518,7 +523,10 @@ static void build_welcome(const cJSON *m)
         else
             snprintf(a, sizeof a, T(S_UNFINISHED), b);
         text(left, a, F44, C_MUTED, 0);
-        snprintf(a, sizeof a, T(S_THIS_RELEASE), version, macos);
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "installer_only")))
+            snprintf(a, sizeof a, "%s", version);
+        else
+            snprintf(a, sizeof a, T(S_THIS_RELEASE), version, macos);
         text(left, a, F44, C_MUTED, 0);
         box(left, 0, 0, 1, 40, -1, -1, 0, 0);
         const cJSON *it;
@@ -540,7 +548,8 @@ static void build_welcome(const cJSON *m)
         box(left, 0, 0, 1, 12, -1, -1, 0, 0);
         lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 32);
         button(row, 360, 130, T(S_OTHER_LANG), 0, on_lang, NULL);
-        if (finished)   /* an installation that stopped is carried on first */
+        /* an installation that stopped is carried on first; the owner's update (ota.py) takes no published release */
+        if (finished && !cJSON_HasObjectItem(m, "installer_only"))
             button(row, 480, 130, T(S_CHECK_UPDATE), 0, on_action, "check_update");
         button(row, 360, 130, T(saved ? S_RESTART_NOW : S_REBOOT_MENU), 0, on_reboot, NULL);
         const cJSON *uc = cJSON_GetObjectItemCaseSensitive(m, "update_check");

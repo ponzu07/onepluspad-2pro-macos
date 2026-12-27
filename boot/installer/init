@@ -88,6 +88,10 @@ for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
 # disk's read-only bit.
 blockdev --setro "$DISK"
 # The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
+if [ -f /etc/erhai-ota/owner.pub ]; then
+    python3 /opt/erhai/src/tools/installer/ota.py </dev/null >/run/erhai/setup.log 2>&1
+    exec reboot -f
+fi
 if [ -f /opt/erhai/src/tools/installer/erhai-setup ]; then
     python3 /opt/erhai/src/tools/installer/erhai-setup </dev/null >/run/erhai/setup.log 2>&1 &
 fi
