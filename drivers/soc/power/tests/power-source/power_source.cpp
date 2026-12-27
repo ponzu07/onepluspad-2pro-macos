@@ -87,6 +87,41 @@ int main() {
     view.online = true;
     assert(publish(&owner, battery, contract, view, 11600) && published->statusUpdates == before + 3);
 
+    const auto *parent = published;
+    assert(parent->registered_ && parent->attachedTo_ == &owner);
+    const unsigned services = IOService::liveServices;
+    const unsigned attachments = IOService::liveAttachments;
+    const unsigned registrations = IOService::registrations;
+    battery.value[PbmCycles] = 0;
+    battery.valid |= pagani_bm_bit(PbmCycles);
+    for (unsigned step : {1u, 2u}) {
+        const unsigned detached = IOService::detachCalls;
+        IOService::failAttachOnCall = IOService::attachCalls + step;
+        assert(publish(&owner, battery, contract, view, 12000));
+        assert(IOService::attachCalls == IOService::failAttachOnCall);
+        assert(IOService::liveAttachments == attachments);
+        assert(IOService::liveServices == services);
+        assert(IOService::detachCalls == detached + step - 1);
+        assert(IOService::registrations == registrations);
+        assert(published == parent && parent->attachedTo_ == &owner);
+        assert(!published->isCharging());
+        checkReason(0x01000000u);
+    }
+
+    IOService::failAttachOnCall = 0;
+    const unsigned calls = IOService::attachCalls;
+    view.limitHeld = false;
+    for (unsigned now : {13000u, 14000u}) {
+        assert(publish(&owner, battery, contract, view, now));
+        assert(IOService::attachCalls == calls + 2);
+        assert(IOService::liveAttachments == attachments + 2);
+        assert(IOService::liveServices == services + 2);
+        assert(IOService::registrations == registrations + 2);
+        assert(published == parent && parent->attachedTo_ == &owner);
+        assert(published->isCharging());
+        checkReason(0);
+    }
+
     puts("PowerSource: ChargerData NotChargingReason is 64-bit and resets on release/stale");
     return 0;
 }

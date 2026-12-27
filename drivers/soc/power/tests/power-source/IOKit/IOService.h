@@ -112,10 +112,30 @@ class IOService : public OSObject {
     std::map<std::string, OSObject *> properties_;
 public:
     bool registered_ = false;
+    IOService *attachedTo_ = nullptr;
+    static inline unsigned liveServices = 0, liveAttachments = 0, registrations = 0;
+    static inline unsigned attachCalls = 0, detachCalls = 0, failAttachOnCall = 0;
+    IOService() { ++liveServices; }
     virtual bool init() { return true; }
     virtual void free() {}
-    bool attach(IOService *) { return true; }
-    void registerService(unsigned = 0) { registered_ = true; }
+    bool attach(IOService *provider) {
+        assert(provider && !attachedTo_);
+        if (++attachCalls == failAttachOnCall) return false;
+        retain();
+        provider->retain();
+        attachedTo_ = provider;
+        ++liveAttachments;
+        return true;
+    }
+    void detach(IOService *provider) {
+        assert(provider && attachedTo_ == provider);
+        ++detachCalls;
+        attachedTo_ = nullptr;
+        --liveAttachments;
+        provider->release();
+        release();
+    }
+    void registerService(unsigned = 0) { registered_ = true; ++registrations; }
     bool setProperty(const char *key, OSObject *value) {
         if (!key || !value) return false;
         auto found = properties_.find(key);
@@ -131,6 +151,7 @@ public:
         return ok;
     }
     ~IOService() override {
+        --liveServices;
         for (auto &property : properties_) property.second->release();
     }
 };
