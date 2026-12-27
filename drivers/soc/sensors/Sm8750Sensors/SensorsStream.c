@@ -137,6 +137,13 @@ static void light_invalid(SsEngine *e)
     publish(e, SS_OUT_LIGHT_STATE);
 }
 
+static void accel_invalid(SsEngine *e, uint64_t at)
+{
+    /* 停止を送れず同じ測定が続いても、無効な間は向きの判定時間に含めない。 */
+    sno_init(&e->orient);
+    set_edge(e, PS_EDGE_NONE, at);
+}
+
 /* ---- the conditions -> what each stream wants ---- */
 static void apply(SsEngine *e, uint64_t at)
 {
@@ -149,7 +156,7 @@ static void apply(SsEngine *e, uint64_t at)
     const int accel = !held && ss_accel_wanted(c);
     pas_want(&e->accel, accel, at);
     e->ch[SS_ACCEL].why = held ? held : ss_accel_blocker(c);
-    if (!accel) set_edge(e, PS_EDGE_NONE, at);
+    if (!accel) accel_invalid(e, at);
 }
 
 static void restart(SsEngine *e, int i, uint64_t at)
@@ -164,10 +171,7 @@ static void restart(SsEngine *e, int i, uint64_t at)
     ch->last_state = PAS_OFF;
     ch->hub_rate_milli = 0;
     ch->sample_session = 0;
-    if (i == SS_ACCEL) {
-        sno_init(&e->orient);
-        set_edge(e, PS_EDGE_NONE, at);
-    }
+    if (i == SS_ACCEL) accel_invalid(e, at);
     apply(e, at);
 }
 
@@ -271,7 +275,7 @@ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t strea
     }
     emit(e, i, &txt, t, 0);
     if (replaced) close_port(e, i);
-    else restart(e, i, t);
+    restart(e, i, t);
 }
 
 void ss_from_list(SsEngine *e, const ScClient *list)
@@ -331,7 +335,10 @@ static void observe(SsEngine *e, int i, uint64_t at)
     SsChannel *ch = &e->ch[i];
     PasStream *s = stream_of(e, i);
     SntText t;
-    if (i == SS_LIGHT && (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING))) light_invalid(e);
+    if (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING)) {
+        if (i == SS_LIGHT) light_invalid(e);
+        else accel_invalid(e, at);
+    }
     if (s->timeouts != ch->timeouts_seen) {
         ch->timeouts += s->timeouts - ch->timeouts_seen;
         ch->timeouts_seen = s->timeouts;
