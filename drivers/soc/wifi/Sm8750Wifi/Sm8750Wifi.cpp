@@ -382,14 +382,15 @@ constexpr vm_offset_t kStackBytes = 16384;
 thread_t gLadderThread;
 vm_offset_t gStackStart = kStackBytes, gStackLeast = kStackBytes;
 int32_t gStackLeastAt;
-inline void stackMark()
+inline bool stackMark()
 {
-  if (!gLadderThread || current_thread() != gLadderThread) return;
+  if (current_thread() != __atomic_load_n(&gLadderThread, __ATOMIC_ACQUIRE)) return false;
   const vm_offset_t left = ml_stack_remaining();
   if (left < gStackLeast) {
     gStackLeast = left;
     gStackLeastAt = sm8750_wifi_stage;
   }
+  return true;
 }
 
 // ---- the log, and why part of it waits (wifi-4a, 2026-11-12) ----
@@ -410,7 +411,6 @@ char *gDeferBuf;
 unsigned gDeferCount, gDeferDropped;   // gDeferCount: lines written (the ladder's thread only, published with a release store)
 unsigned gDeferPrinted;                // lines printed (claimed one at a time, so the helper and the last flush never repeat one)
 uint64_t gDeferSince;
-thread_t gDeferThread;
 uint32_t gDeferPhase;                  // bumped at every phase change: the helper prints what is held
 uint32_t gPrinterRun, gPrinterExited;  // the helper runs / has returned (atomics)
 constexpr uint32_t kUntilKicked = ~0u;
@@ -429,14 +429,15 @@ unsigned deferPrintHeld(const char *buffer);
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  stackMark();
+  const bool onLadder = stackMark();
   char line[erhai_log::kFormatBufSize];
   va_list ap;
   va_start(ap, fmt);
   const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
   if (n < 0) line[0] = '\0';
-  if (gDeferBuf && current_thread() == gDeferThread && (gSyncNotes || gSyncAfterLevel5)) {
+  const bool deferred = onLadder && gDeferBuf;
+  if (deferred && (gSyncNotes || gSyncAfterLevel5)) {
     deferPrintHeld(gDeferBuf);
     const size_t used = strlen(line);
     if (used + 1 < sizeof line)
@@ -444,7 +445,7 @@ void note(const char *fmt, ...)
     erhai_log::logLine("Sm8750Wifi: ", line);
     return;
   }
-  if (gDeferBuf && current_thread() == gDeferThread) {
+  if (deferred) {
     // A ring of kDeferLines: a line is written over only once the helper has printed it (level 8 runs for minutes after the
     // ladder's start, and its lines would not fit a buffer that is only filled once).
     const unsigned n = gDeferCount;
@@ -527,7 +528,6 @@ void deferStart()
   }
   gDeferCount = gDeferDropped = gDeferPrinted = 0;
   gDeferSince = nowMs();
-  gDeferThread = current_thread();
   __atomic_store_n(&gPrinterRun, 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&gPrinterExited, 0u, __ATOMIC_RELEASE);
   // sm8750-wifi-defer=2: no helper (the fifth round's way: everything at the ladder's end, and no watch of the deadlines), the
@@ -574,8 +574,7 @@ void deferPhase()
 
 void reportStack(const char *where)
 {
-  if (!gLadderThread) return;
-  stackMark();
+  if (!stackMark()) return;
   note("stack: %lu of %lu bytes free at the thread's start, the least so far %lu (at stage %d); %s", (unsigned long)gStackStart,
        (unsigned long)kStackBytes, (unsigned long)gStackLeast, gStackLeastAt, where);
 }
@@ -1314,8 +1313,7 @@ int wcnVrm(void *, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned c
 }
 SM8750_WCN_KERNEL_RAILS(gWcn, Sm8750WcnTagWifi, "Sm8750Wifi", wcnVrm, hwPmic, nullptr);
 // Wi-Fi no longer runs on the rails: its owner bit back (with sm8750-wifi-release=1 the last owner withdraws the helper's enables).
-unsigned wcnPutOwners() { return sm8750_wcn_rails_put(&gWcn.rails, SM8750_WCN_WLAN | (gArgs.release ? unsigned(SM8750_WCN_RELEASE) : 0u)); }
-void wcnPut() { (void)wcnPutOwners(); }
+void wcnPut() { sm8750_wcn_rails_put(&gWcn.rails, SM8750_WCN_WLAN | (gArgs.release ? unsigned(SM8750_WCN_RELEASE) : 0u)); }
 // Collapse PCIe0 and its PHY after WLAN_EN is low and PERST# is asserted; the PCIe NoC's vote goes between its clocks and its
 // power domain (hwBusRelease), or here when the controller's windows were never mapped.
 void irqClose();
@@ -1329,10 +1327,10 @@ PcieSleepState pcieDownNow()
   return pciePowerDown(gHw);
 }
 // A level from 3 up gave the chip up: the rails' owner bit goes, then PCIe0 with the PCIe NoC's vote (PCIe0 is Wi-Fi's alone).
-bool gChipHeld;   // level 2 came up and nothing has given the chip up since (the restart powers it down only then)
+bool gChipHeld;   // 無線の電源を取得済みで、まだ返していない。
 PcieSleepState chipRelease()
 {
-  wcnPut();
+  if (gChipHeld) wcnPut();
   gChipHeld = false;
   return pcieDownNow();
 }
@@ -2370,7 +2368,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     }
     if (now - since > gArgs.fwTimeoutMs || levelLate()) {
       if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE))
-        note("level 4: a stop was asked for (%s) in phase %s", gStopWhy, mhiPhaseName(phase));
+        note("level 4: a stop was asked for (%s) in phase %s", __atomic_load_n(&gStopWhy, __ATOMIC_ACQUIRE), mhiPhaseName(phase));
       else if (levelLate())
         note("level 4: the level's hard deadline (%u ms) passed in phase %s", gArgs.deadlineMs, mhiPhaseName(phase));
       phase = mhiTimedOut(boot);
@@ -2939,7 +2937,6 @@ bool gHttPlanned;
 Dp gDp;                             // level 8: the data path's rings (WifiDp.h), out of the same window
 bool gDpPlanned;
 Link gLink;
-volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
 volatile uint32_t gRadioUsable;     // 1 from a pass's level 6 hand-off to level 7 until chip-down or level 7's end (DRIVER_AVAILABLE)
 volatile uint32_t gStopRequested;   // set by the power hook, read by the ladder each turn
 const char *volatile gStopWhy = "a stop";   // what asked (stopRadio's caller: "suspend", "shutdown")
@@ -3081,11 +3078,8 @@ void linkSleep(uint32_t seen)
 }
 
 // The teardown: the scan stopped and the virtual device deleted, waited for (bounded), then the rings disabled.
-bool gLinkTornDown;   // linkTeardown ran since level 6's linkBegin (stopRadio's does not run it twice)
 void linkTeardown()
 {
-  if (gLinkTornDown) return;
-  gLinkTornDown = true;
   const uint64_t deadline = nowMs() + 1000;
   bool idle = false;
   while (!idle && nowMs() < deadline) {
@@ -3237,8 +3231,6 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   gLink.noteCtx = nullptr;
   const uint64_t started = nowMs();
   linkBegin(gLink, gCe, gChipIo, options, started);
-  gLinkTornDown = false;
-  gLinkRunning = true;
   // Six message steps, the four of the radio's set-up (P22) and the scan — or the hold instead of it.
   // P23 adds the data interface's connection, two statistics waits, its version, the rings and a second scan.
   const uint64_t overall = started + uint64_t(gArgs.wmiTimeoutMs) * 12 + gArgs.l6regwait + options.countryWaitMs +
@@ -3420,11 +3412,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "the scan is done" : "stopped",
        (unsigned long long)(nowMs() - started), done ? gLink.step : gLink.failedStep,
        linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ", ", done ? "" : linkErrorName(gLink.error));
-  // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
-  if (!handOff) {
-    linkTeardown();
-    gLinkRunning = false;
-  }
+  // 引き渡したときは接続処理の成否にかかわらず、呼び出し元が仮想機器とリングを停止する。
+  if (!handOff) linkTeardown();
   char state[200];
   snprintf(state, sizeof state, "step %d %s%s%s; %u network(s), endpoint %d, %u credits", done ? gLink.step : gLink.failedStep,
            linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ": ", done ? "" : linkErrorName(gLink.error),
@@ -3445,41 +3434,32 @@ PowerState gPowerStorage;       // the rails and pins as level 2 left them: what
 volatile uint32_t gSleeps, gWakes;   // system sleeps and wakes seen with the radio kept on (level 8)
 PowerState *gPowerState;
 Options gPowerOptions;
-bool gRadioStopped;
-bool gStopLeftToLadder;   // stopRadio found the ladder's thread still at work and left the power-down to it (review F4)
+WifiShutdown gShutdown;
 // While kCycle stays set (wifiOffPins() not read back off yet), the radio-off is retried at the old loop's pace.
 constexpr uint32_t kOffPinRetryMs = 20;
 
 void profileClear();
+void finishRadioStop();
 
 void stopRadio(const char *why)
 {
-  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) || gArgs.level < 2) return;
-  __atomic_store_n(&gRadioStopped, true, __ATOMIC_RELEASE);
-  profileClear();   // the join profile does not outlive the radio
-  gStopWhy = why;
-  __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
-  workKick();
-  const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
-  while (gLinkRunning && nowMs() < deadline) IOSleep(10);
-  note("%s: stopping the radio (the ladder's thread %s)", why, gLinkRunning ? "did not finish in 2.5 s" : "is done");
-  if (gLinkRunning) {
-    // review F4: the ladder's thread still owns the hardware (a teardown that does not end): powering it down from here would
-    // put WLAN_EN low and PERST# under its register writes. It powers the radio down itself once it is out (chipDown).
-    note("%s: the radio is left to the ladder's thread, which powers it down when its teardown ends", why);
-    __atomic_store_n(&gStopLeftToLadder, true, __ATOMIC_SEQ_CST);
-    return;
+  if (gArgs.level < 2) return;
+  const auto owner = gShutdown.request();
+  if (owner == WifiShutdown::Stopped) return;
+  if (owner != WifiShutdown::Requested) {
+    __atomic_store_n(&gStopWhy, why, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+    profileClear();
+    workKick();
+    if (owner == WifiShutdown::Idle) {
+      finishRadioStop();
+      return;
+    }
   }
-  if (gLink.ce) linkTeardown();
-  if (gPowerState && gWin[kWinTlmm].va) {
-    // The chip is given up for good, so the rails are given back once it is off: Bluetooth keeps them up if it is running, and
-    // with sm8750-wifi-release=1 the last owner withdraws the enables this driver added. The NoC vote goes inside the suspend.
-    unsigned left = 0;
-    const PcieSleepState pcieDown = pcieSuspendNow(*gPowerState, gPowerOptions, [&left] { left = wcnPutOwners(); }).down;
-    note("%s: WLAN_EN is low and PERST# asserted; PCIe0 down %u (gdsc %08x/%08x clkref %08x); the rails are given back "
-         "(owners left %#x) and the Wi-Fi path stays off until the next boot",
-         why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
-  }
+  // 接続と転送リングの終了を待つ従来の上限を過ぎても、停止の担当は変えない。
+  const uint64_t deadline = nowMs() + 2500;
+  while (!gShutdown.stopped() && nowMs() < deadline) IOSleep(10);
+  if (!gShutdown.stopped()) note("%s: the radio is still stopping on its owner thread", why);
 }
 
 // A system sleep with sm8750-wifi-sleepoff=2: the ladder's thread is asked to stop (every level's waits end, level 7 tears its
@@ -3493,11 +3473,12 @@ volatile uint32_t gParkedFor;
 void parkRadio()
 {
   const uint32_t sleep = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
-  gStopWhy = "suspend";
+  __atomic_store_n(&gStopWhy, static_cast<const char *>("suspend"), __ATOMIC_RELEASE);
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
   workKick();
   const uint64_t started = nowMs(), deadline = started + 3500;
-  while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && nowMs() < deadline) IOSleep(10);
+  while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && !gShutdown.stopped() && nowMs() < deadline) IOSleep(10);
+  if (gShutdown.stopped()) return;
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
     IOLog("Sm8750Wifi: power: the radio is parked for system sleep %u (%llu ms after the sleep's stop)\n", sleep,
           (unsigned long long)(nowMs() - started));
@@ -7253,12 +7234,17 @@ void chipDown(PowerState &power, const Options &opt)
     pcieDown = held ? chipRelease() : pcieDownNow();
   }
   linkReset(gLink);
-  gLinkRunning = false;
   IOLog("Sm8750Wifi: pcie0 sleep: down %u gdsc %08x/%08x clkref %08x\n",
         pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
   note("restart: the radio is powered down (WLAN_EN low, PERST# asserted%s; PCIe0 down %u gdsc %08x/%08x clkref %08x)",
        held ? "; the PCIe NoC's vote and the rails' owner bit given back" : "",
        pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
+}
+
+void finishRadioStop()
+{
+  if (gPowerState && gWin[kWinTlmm].va) chipDown(*gPowerState, gPowerOptions);
+  gShutdown.complete();
 }
 
 // Every level's state as at the boot, before a restart's pass (the chip is powered down: nothing of the window is in use any
@@ -7293,7 +7279,6 @@ __attribute__((noinline)) void ladderReset()
   renew(gDp);
   gDpPlanned = false;
   linkReset(gLink);
-  gLinkRunning = false;
   staPmfReset(gSta);
   saeRelayReset(gSta.sae);
   renew(gSta);
@@ -7725,8 +7710,9 @@ int level7(IOService *owner)
     if (!stopping && (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || levelLate())) {
       const bool requested = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;
       if (requested) stoppedOnRequest = true;
+      const char *stopReason = __atomic_load_n(&gStopWhy, __ATOMIC_ACQUIRE);
       note("level 7: %s during %s: the join is taken down",
-           requested ? (gStopWhy[0] == 's' && gStopWhy[1] == 'h' ? "a shutdown or restart asked the radio to stop"
+           requested ? (stopReason[0] == 's' && stopReason[1] == 'h' ? "a shutdown or restart asked the radio to stop"
                                                                  : "a suspend asked the radio to stop")
                      : "the level's hard deadline passed",
            staStepName(gSta.step));
@@ -7961,9 +7947,6 @@ int level7(IOService *owner)
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.choice.net.ssidRaw[i] = 0;
   for (unsigned i = 0; i < sizeof gSta.choice.net.ssid; ++i) gSta.choice.net.ssid[i] = 0;
   gSta.ssidLength = 0;
-  linkTeardown();
-  gLinkRunning = false;
-  __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
   // A stop that a suspend or a shutdown asked for is the level's normal end, not its failure (boot 10i's "FAILED at stage
   // 718" was the restart that ended the run).
   gL7EndedOnRequest = stoppedOnRequest && !gChipDead;
@@ -8204,26 +8187,30 @@ void Sm8750Wifi::free()
 void Sm8750Wifi::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "sm8750-wifi");
-  gLadderThread = current_thread();
-  gStackStart = ml_stack_remaining();
-  gStackLeast = gStackStart;
   auto *service = static_cast<Sm8750Wifi *>(self);
-  service->run();
+  if (gShutdown.begin()) {
+    gStackStart = ml_stack_remaining();
+    gStackLeast = gStackStart;
+    __atomic_store_n(&gLadderThread, current_thread(), __ATOMIC_RELEASE);
+    service->run();
+    levelEnd();
+    if (!gShutdown.leave()) finishRadioStop();
+    deferFlush();
+    __atomic_store_n(&gLadderThread, thread_t{}, __ATOMIC_RELEASE);
+  }
   service->release();
 }
 
 // The power contract: kOff stops the radio (below level 8, and with sm8750-wifi-sleepoff=1, nothing comes back on the wake,
-// §10.14; level 8's default parks it and the wake's restart brings it back, below). Stopping it waits for the ladder's own
-// thread (at most 2 s) and then for the chip to take the two commands (at most 1 s), which is longer than the one second a
-// synchronous answer may take — so the answer is a deadline in microseconds and an acknowledgement when it is done
-// (docs/power.md §4), and the waiting happens on a thread of its own.
+// §10.14; level 8's default parks it and the wake's restart brings it back, below).
+// 停止待ちは同期応答の1秒を超え得るため、別スレッドで待ってから応答する(docs/power.md §4)。
 IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
 {
   if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
   // sm8750-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
   // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
   // association as the firmware kept it, or ended (then the rejoin takes it up again).
-  if (gArgs.level >= 8 && !gArgs.sleepOff && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
+  if (gArgs.level >= 8 && !gArgs.sleepOff && !gShutdown.requested()) {
     if (state == sm8750power::kOff) {
       __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
       workKick();
@@ -8238,7 +8225,7 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
   // Level 8's default (sm8750-wifi-sleepoff=2, after boot 10k): at a system sleep the ladder's thread stops the join, powers the
   // radio down and parks it (a thread of this driver's waits for that, the acknowledgement late); at the wake the ladder runs
   // again from level 2 (the restart).
-  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
+  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !gShutdown.requested()) {
     if (state == sm8750power::kOff) {
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_SEQ_CST);
       workKick();
@@ -8260,7 +8247,7 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
     }
     return sm8750power::kAckNow;
   }
-  if (state != sm8750power::kOff || gArgs.level < 2 || __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
+  if (state != sm8750power::kOff || gArgs.level < 2 || gShutdown.requested()) return sm8750power::kAckNow;
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Wifi::stopThread, this, &t) != KERN_SUCCESS) {
     stopRadio("suspend");   // no thread to be had: do it here, late acknowledgement and all
@@ -8288,12 +8275,9 @@ void Sm8750Wifi::parkThread(void *self, wait_result_t)
 
 void Sm8750Wifi::systemWillShutdown(IOOptionBits specifier)
 {
-  if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) {
-    IOService::systemWillShutdown(specifier);
-    return;
-  }
   uint32_t idle = 0;
-  if (gArgs.haltWatch && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) &&
+  const bool halting = specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart;
+  if (halting && gArgs.haltWatch && __atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE) &&
       __atomic_compare_exchange_n(&sHaltWatching, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     thread_t t = nullptr;
     if (kernel_thread_start(&haltWatch, nullptr, &t) != KERN_SUCCESS) __atomic_store_n(&sHaltWatching, 0u, __ATOMIC_RELEASE);
@@ -8303,7 +8287,7 @@ void Sm8750Wifi::systemWillShutdown(IOOptionBits specifier)
             "here)\n");
     }
   }
-  if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) stopRadio("shutdown");
+  if (halting) stopRadio("shutdown");
   IOService::systemWillShutdown(specifier);
 }
 
@@ -8393,22 +8377,12 @@ void Sm8750Wifi::run()
     unmapAll();
     return;
   }
-  // The lines level 4 starts holding at the boot loader's doorbell (note(), deferStart) come out on every way out of the ladder.
-  struct LadderExit {
-    ~LadderExit()
-    {
-      levelEnd();
-      deferFlush();
-    }
-  } ladderExit;
   // One pass of levels 2 to 7 at the boot; at level 8 another after each restart (the firmware died, a level failed, the wake
   // from a system sleep): the chip is powered down between two passes and every level's state is as at the boot.
   const bool restarts = gArgs.level >= 8 && gArgs.restart;
   for (uint32_t pass = 1;; ++pass) {
     const int end = runPass(pass, power, opt);
     if (!restarts) {
-      // a stop that found the ladder still at work left the power-down to it (review F4)
-      if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       if (end == kPassUnmap) unmapWindows();
       break;
     }
@@ -8442,8 +8416,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   };
   // A stop asked for (a system sleep at level 8) between two levels: the chip is given up before the next one begins.
   auto stopAsked = [&]() {
+    if (gShutdown.requested()) return true;
     if (!__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) && !gUserControl.radioStop()) return false;
-    note("level %d: done, but a stop was asked for (%s): the next level does not begin", e.level, gStopWhy);
+    note("level %d: done, but a stop was asked for (%s): the next level does not begin", e.level,
+         __atomic_load_n(&gStopWhy, __ATOMIC_ACQUIRE));
     safeOff(gHw, power, opt);
     chipPut();
     e.failed = true;
@@ -8459,6 +8435,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   gWcn.rails.blind = int(gArgs.blind);
   int rc = sm8750_wcn_pmu_lock(&gWcn.rails, 1);
   if (!rc) {
+    if (gShutdown.requested()) {
+      sm8750_wcn_pmu_lock(&gWcn.rails, 0);
+      return kPassEnd;
+    }
     rc = sm8750_wcn_rails_get(&gWcn.rails, SM8750_WCN_WLAN);
     for (unsigned i = 0; i < kRailCount; ++i) {
       const auto &r = gWcn.rails.rail[i];
@@ -8469,6 +8449,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     if (rc) {
       power.step = gWcn.rails.step ? gWcn.rails.step : -kStepRailsRead;
       power.error = rc == Sm8750WcnBusy ? kErrRailVote : rc;
+    } else if (gShutdown.requested()) {
+      gChipHeld = true;
+      sm8750_wcn_pmu_lock(&gWcn.rails, 0);
+      return kPassEnd;
     } else {
       ranPowerUp = true;
       rc = powerUp(power, gHw, opt);
@@ -8487,10 +8471,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   e.level = 2;
   if (rc) {
     stage(power.step, "level 2 stopped here");
-    note("level 2: FAILED at step %d (%s): WLAN_EN is low and PERST# asserted; nothing above this level ran", power.step,
-         errorName(power.error));
+    note("level 2: stopped at step %d (%s)", power.step, errorName(power.error));
     e.failed = true;
-    return kPassUnmap;
+    // 診断でWLAN_ENを上げたままにしたときは、後から来る終了通知でも端子を戻せるようにする。
+    return ranPowerUp && rc == kErrStopped && power.step == kStepWlanEn ? kPassEnd : kPassUnmap;
   }
   gChipHeld = true;
   note("level 2: done (rails voted, WLAN_EN high, PERST# low, SW_CTRL in %u)", power.swCtrlIo & 1u);
@@ -8516,10 +8500,10 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   e.level = 3;
   if (rc) {
     stage(link.step, "level 3 stopped here");
-    note("level 3: FAILED at step %d (%s): WLAN_EN is low and PERST# asserted", link.step, errorName(link.error));
+    note("level 3: stopped at step %d (%s)", link.step, errorName(link.error));
     chipPut();
     e.failed = true;
-    return kPassUnmap;
+    return rc == kErrStopped ? kPassEnd : kPassUnmap;
   }
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
@@ -8643,7 +8627,6 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   }
   if (gLink.step == kLinkHandOff) {
     // ---- level 7 -------------------------------------------------------------------------------------------------------
-    if (gArgs.level >= 7) __atomic_store_n(&gRadioUsable, 1u, __ATOMIC_SEQ_CST);   // scans and joins are served from here
     reportStack("level 7 begins");
     e.level = 7;
     // Its own hard deadline: the profile's wait, its scans, the join's steps and the watch, with room for the teardown. A
@@ -8653,7 +8636,14 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
                          gArgs.clientWaitMs + 15000;
     if (gArgs.l7hold) levelBegin(7, own > 0xffffffffull ? 0xffffffffu : uint32_t(own));
     else levelEnd();
-    rc = level7(this);
+    if (gShutdown.requested()) {
+      gL7EndedOnRequest = true;
+    } else {
+      if (gArgs.level >= 7) __atomic_store_n(&gRadioUsable, 1u, __ATOMIC_SEQ_CST);
+      rc = level7(this);
+    }
+    linkTeardown();
+    __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
     levelEnd();
     writeSummary("level 7");
     stage(rc ? -718 : 718, rc                  ? "level 7 stopped before its end"
@@ -8727,10 +8717,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
     const uint32_t seen = gWork.now();
-    if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
-      if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
-      return false;
-    }
+    if (gShutdown.requested()) return false;
     const uint32_t idleUser = gUserControl.read();
     if (gUserControl.pending(idleUser) && !(idleUser & WifiUserControl::kCycle))
       gUserControl.stopped(idleUser);  // level7/its station have ended
@@ -8812,10 +8799,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       gWork.wait(seen, kUntilKicked);
     }
   }
-  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown that came with the wake: no pass begins (review F6)
-    if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
-    return false;
-  }
+  if (gShutdown.requested()) return false;
   // The restart.
   __atomic_add_fetch(&gRestarts, 1u, __ATOMIC_RELEASE);
   wakeGeneration = 0;
