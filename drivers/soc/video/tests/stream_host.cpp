@@ -333,15 +333,48 @@ static void ownerTests() {
   CHECK(t.closing(ids[5],false)==0);t.closed(ids[5],true);
   uint32_t again=0;CHECK(t.acquire(&again)==-16&&t.index(ids[5])<0);
 }
+struct DecoderLoad {
+  DecSession<Peer> &tx;
+  struct { vload::Demand demand; } lease{};
+  unsigned changes = 0;
+  explicit DecoderLoad(Fixture &f) : tx(f.tx) {
+    auto &d = lease.demand;
+    d.mbpf = vload::mbpf(3840, 2160);
+    d.decoder = true;
+    d.fps = vload::kMaximumFps;
+  }
+  void retune() { ++changes; }
+  void account(uint64_t us, uint32_t size) {
+    auto *owner = this;
+    auto &gBringup = *this;
+    auto nowUs = [us] { return us; };
+#include "video-input-load.inc"
+  }
+};
+
 static void persistentTests() {
-  Fixture f;f.start();f.pump();CHECK(f.tx.r.ebd==1);
+  Fixture f;
+  DecoderLoad load(f);
+  auto &d = load.lease.demand;
+  load.account(0, sizeof kAccessUnit);
+  CHECK(d.counted == 1 && d.maxInput == sizeof kAccessUnit);
+  f.start();f.pump();CHECK(f.tx.r.ebd==1);
   CHECK(f.peer.comvCounts==std::vector<uint32_t>({4,4})&&f.peer.comvSizes==std::vector<uint32_t>({172544,172544}));
   f.peer.autoEbd=false;
   const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000002ull)==0);
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000003ull)==0);
   const auto etbs=f.tx.r.etb;
-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==1&&f.tx.r.etb==etbs&&f.tx.ledger.pending==3);
+  // 4Kを119枚受理した1秒の末尾で、2枠とも入力の返却を待つ。
+  for (unsigned i=1;i<119;++i) d.queued(i * 8000, sizeof au);
+  const auto changes = load.changes;
+  std::vector<uint8_t> next(sizeof kAccessUnit + 1, 0);
+  for (unsigned i=0;i<120;++i) {
+    load.account(960000 + i * 300, unsigned(next.size()));
+    CHECK(f.tx.streamSubmit(next.data(),unsigned(next.size()),0x100000004ull)==1);
+  }
+  CHECK(f.tx.r.etb==etbs && f.tx.ledger.pending==3);
+  CHECK(d.counted==119 && !d.measured && d.maxInput==sizeof kAccessUnit && d.windowUs==0);
   f.peer.output(0x100000003ull,4);f.peer.output(0x100000002ull,2);f.peer.output(0x100000001ull,1);f.pump();
   CHECK(f.tx.r.decoded==3&&f.tx.outputCount==3&&f.tx.r.ebd==1);
   DecSession<Peer>::OutputFrame a,b,c;
@@ -351,14 +384,28 @@ static void persistentTests() {
   CHECK(f.tx.releaseOutput(b.index,b.token)==0&&f.tx.releaseOutput(c.index,c.token)==0);
   // FBD never frees an input slot. Both DMA slots stay read-only to the host
   // until their independent, timestamp-free EBDs are parsed.
-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==1);
+  load.account(1000000, unsigned(next.size()));
+  CHECK(f.tx.streamSubmit(next.data(),unsigned(next.size()),0x100000004ull)==1);
+  CHECK(d.counted==119 && !d.measured && load.changes==changes);
+  vload::Budget budget;
+  vload::Demand other;
+  other.mbpf = d.mbpf;
+  other.fps = 30;
+  CHECK(budget.add(&d));
+  CHECK(budget.admit(other)==vload::Admit::Ok);
   f.peer.ebd(1);f.pump();CHECK(f.tx.r.ebd==2&&f.tx.ledger.inputOwned[0]&&!f.tx.ledger.inputOwned[1]);
-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==0);f.peer.output(0x100000004ull,2);f.pump();
+  load.account(1000100, unsigned(next.size()));
+  CHECK(f.tx.streamSubmit(next.data(),unsigned(next.size()),0x100000004ull)==0);
+  CHECK(d.measured && d.counted==0 && d.fps==120 && d.maxInput==next.size());
+  CHECK(load.changes==changes+1 && budget.admit(other)==vload::Admit::Ok);
+  f.peer.output(0x100000004ull,2);f.pump();
   CHECK(f.tx.ledger.rawHeld[a.index]&&f.tx.ledger.pending==2);
   CHECK(std::equal(before.begin(),before.end(),held));
   f.releaseAll();CHECK(f.tx.releaseOutput(a.index,a.token)==0);
   f.peer.ebd(0);f.peer.ebd(1);f.pump();CHECK(f.tx.r.ebd==4&&f.tx.r.decoded==4);
+  load.account(1009000, sizeof au);
   CHECK(f.tx.streamSubmit(au,sizeof au,0x100000005ull)==0);
+  CHECK(d.counted==1 && d.windowUs==1009000);
   f.peer.output(0x100000005ull,2);f.peer.ebd(0);f.pump();f.releaseAll();
   CHECK(f.peer.opens==1&&f.peer.dpbs==4&&f.peer.settingsResume==1&&f.tx.r.psc==1);
   CHECK(f.tx.ledger.inputReuse>0&&f.tx.ledger.rawReuse>0&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
@@ -478,7 +525,10 @@ static void corruptPictureTests() {
 static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
+  DecoderLoad load(f);
+  load.account(1000, sizeof au);
   CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(au,sizeof au,9)==1&&f.tx.r.etb==8);
+  CHECK(!load.lease.demand.counted && !load.lease.demand.maxInput && !load.changes);
   // Credits count pictures, not EBDs. An idle but firmware-pending picture
   // still has a deadline; a completely idle session does not.
   CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);
