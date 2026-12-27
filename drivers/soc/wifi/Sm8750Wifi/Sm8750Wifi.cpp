@@ -6169,6 +6169,8 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
 // The association's state, as the join machine has it, into the data path, en0 and the port.
 void level8Follow(uint64_t now)
 {
+  const bool station = stationLinkLive();
+  if (!station && !gL8.live && !gL8.saeArmedGeneration) return;
   const auto request = joinRequest();
   const uint32_t result = request.result(now);
   const bool matchesRequest = !request.nativeOwner ||
@@ -6176,7 +6178,7 @@ void level8Follow(uint64_t now)
   // Live from the association's answer on: the access point sends message 1 of the handshake right after it, before the
   // peer's association and the station's up have gone out, and the port must have the association's generation by then. The
   // transmit side waits for the station's up (a frame before it is the firmware's to drop): EAPOL_TX frames wait in the queue.
-  const bool live = matchesRequest && gUserControl.allowed(gUserControl.read()) && stationLinkLive();
+  const bool live = matchesRequest && gUserControl.allowed(gUserControl.read()) && station;
   const bool up = live && gSta.vdevUp;
   if (live && !gL8.live) {
     gL8.earlyEap.clear();
@@ -7345,7 +7347,7 @@ __attribute__((noinline)) void ladderReset()
 void countryTurn(IOService *owner, uint64_t now, bool joining);
 
 __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t waitMs, bool &stoppedOnRequest,
-                                                 uint64_t &stopRequestedAt)
+                                                 uint64_t &stopRequestedAt, uint32_t rearmedGeneration)
 {
   const uint64_t until = nowMs() + waitMs;
   while (nowMs() < until) {
@@ -7360,6 +7362,11 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
       return nullptr;
     }
     if (!gUserControl.allowed(gUserControl.read())) return nullptr;
+    // 切断通知を保留している間は旧リンクを先に解放する。別の接続要求に前の待ち時間を引き継がせない。
+    if (gL8.on && !gL8.live) {
+      const auto request = joinRequest();
+      if (request.nativeOwner && request.generation != rearmedGeneration && request.canStart(now)) return nullptr;
+    }
     linkRun(gLink, now);
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     countryTurn(owner, now, false);
@@ -7865,8 +7872,8 @@ int level7(IOService *owner)
   }
   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
   gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
+  uint32_t rearmedGeneration = 0;
   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
-    bool rearmed = false;
     if (notOurs && gArgs.level >= 8 && gArgs.rejoin && gProfileLock) {
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
@@ -7876,12 +7883,12 @@ int level7(IOService *owner)
         if (sameSuccessfulJoin(gJoinRequest, generation)) rejoinStep = 0;
         if (rejoinStep < 3) {
           gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
-          rearmed = true;
+          rearmedGeneration = gJoinRequest.generation;
         }
       }
       IOLockUnlock(gProfileLock);
     }
-    if (!rearmed) {
+    if (!rearmedGeneration) {
       note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
@@ -7906,7 +7913,7 @@ int level7(IOService *owner)
                                                     : wasUp ? "the station left (a stop or the 802.1X client's LEAVE)"
                                                             : staErrorName(gSta.error),
          waitMs / 1000);
-    why = rejoinWait(owner, waitMs, stoppedOnRequest, stopRequestedAt);
+    why = rejoinWait(owner, waitMs, stoppedOnRequest, stopRequestedAt, rearmedGeneration);
     if (!why && !stoppedOnRequest) continue;
   }
   break;

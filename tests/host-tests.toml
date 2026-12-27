@@ -279,6 +279,9 @@ wifi=drivers/soc/wifi/Sm8750Wifi
 sed -n -e '/^  static const uint32_t kRejoinBackoffMs/p' \
   -e '/^  if (.*joinRequest().nativeOwner) {$/,/^  }$/p' \
   -e '/^    if (gSta.authorized) rejoinStep = /,/^    if (rejoinStep </p' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-rejoin.inc"
+sed -n '/^__attribute__.*rejoinWait(/,/^}$/ { /^  const uint64_t until = /,/^  return nullptr;/p; }' \
+  "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-wait.inc"
+sed -n '/^void level8Follow(/,/^  const bool live = / { /^  /p; }' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-follow.inc"
 sed -n '/^void recordAppleJoin(/,/^}$/ { /^  /p; }' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-record-join.inc"
 sed -n '/^      if (requested && generation && request.nativeOwner/,/^        gPass.sleepGeneration = generation;/p' \
   "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-sleep-join.inc"
