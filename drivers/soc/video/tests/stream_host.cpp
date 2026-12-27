@@ -172,6 +172,84 @@ struct Fixture {
   void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}
   void close() {CHECK(tx.shutdown()==0);CHECK(peer.stops==2&&peer.closes==1&&tx.r.closed);}
 };
+class IOMemoryDescriptor {
+ public:
+  unsigned releases = 0;
+  void release() { ++releases; }
+};
+#include "vt/Sm8750VideoNative.h"
+
+namespace {
+struct NativeOwner {
+  SelfTest<Peer> &tx;
+  IOMemoryDescriptor *loans[stream::Raws]{};
+  bool loanActive[stream::Raws]{};
+  unsigned lease = 0;
+};
+NativeOwner *activeOwner;
+NativeOwner *decoder(uint32_t sid) { return activeOwner && sid == activeOwner->tx.sessionId ? activeOwner : nullptr; }
+constexpr bool gCoreLock = true;
+struct CoreHold { CoreHold() {} };
+struct {
+  int quarantineReason = 0;
+  unsigned returned = 0;
+  void releaseExternalBufferInFlight(unsigned, int slot) { CHECK(slot == 0); ++returned; }
+} gBringup;
+}
+#include "video-return.inc"
+
+static void frameReturnTests()
+{
+  for (const int error : {kOk, kErrSmmu}) {
+    for (bool direct : {false, true}) {
+      Fixture f;
+      f.start(1);
+      f.peer.output(1);
+      f.pump();
+      SelfTest<Peer>::OutputFrame out;
+      CHECK(f.tx.popOutput(out));
+      NativeOwner owner{f.tx};
+      activeOwner = &owner;
+      IOMemoryDescriptor md;
+      native::Frame frame;
+      frame.index = out.index;
+      frame.token = out.token;
+      frame.zeroCopySlot = direct ? 0 : -1;
+      owner.loanActive[out.index] = true;
+      owner.loans[out.index] = frame.memory = direct ? nullptr : &md;
+      auto duplicate = frame;
+      const auto sent = f.peer.ftbs;
+      gBringup = {};
+      gBringup.quarantineReason = error;
+      const uint32_t addr = direct ? vsmmu::kZeroCopyBase : 0;
+      CHECK(sm8750_video_native_frame_release_ext(f.sid, &frame, addr, direct ? 0 : -1, true) == error);
+      CHECK(!frame.hasFrame() && !owner.loanActive[out.index] && !f.tx.ledger.pending && f.tx.ledger.loansEmpty());
+      CHECK(sm8750_video_native_frame_release_ext(f.sid, &duplicate, 0, -1, true) == -22);
+      CHECK(md.releases == unsigned(!direct) && gBringup.returned == unsigned(direct && error));
+      if (error) {
+        CHECK(sm8750_video_native_raw_free_index(f.sid) == error);
+        CHECK(sm8750_video_native_raw_requeue(f.sid, out.index, 0, -1) == error);
+      }
+      CHECK(f.peer.ftbs == sent + unsigned(!error));
+      activeOwner = nullptr;
+    }
+    Fixture f;
+    f.start(1);
+    f.pump();
+    CHECK(f.tx.ledger.pictureNoOutput(1));
+    NativeOwner owner{f.tx};
+    activeOwner = &owner;
+    native::Frame frame;
+    frame.token = 1;
+    frame.noOutput = true;
+    CHECK(sm8750_video_native_frame_release_ext(f.sid, &frame, 0, -1, false) == error);
+    CHECK(!frame.hasFrame() && !f.tx.ledger.pending);
+    CHECK(sm8750_video_native_frame_release_ext(f.sid, &frame, 0, -1, false) == -22);
+    activeOwner = nullptr;
+    gBringup = {};
+  }
+}
+
 static void preparedInputTests() {
   // Session creation may finish well before its first compressed sample. It
   // must not decode the default fixture, start output, or acquire a credit.
@@ -767,7 +845,7 @@ static void passiveHardwareTests() {
   // Corrupt indices/size must never authorize an out-of-bounds pending-head read.
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
-int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
+int main() { frameReturnTests();preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
   queuedSizeTests();
   stockReplyWindowTests();
   firstTimeoutObservationTests();passiveHardwareTests();

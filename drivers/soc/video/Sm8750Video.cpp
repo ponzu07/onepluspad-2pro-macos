@@ -977,7 +977,7 @@ void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
   gTimeoutCaptured=true;
   // All sampling precedes formatting/logging and any worker error cleanup.
   gTimeoutCurrent=owner.tx.observation();
-  gTimeoutHardware.capture(gBringup,sampleMmio);
+  if (!gBringup.quarantineReason) gTimeoutHardware.capture(gBringup,sampleMmio);
   auto &s=gTimeoutText;
   s.note("V6f native owner prepared %u attempted %u sessions %u serial %u previous-valid %u",
     unsigned(owner.prepared),unsigned(owner.attempted),gBringup.leaseCount(),gSessions.serial,unsigned(gPreviousNative.sid!=0));
@@ -1067,6 +1067,7 @@ extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *fo
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
+  if (gBringup.quarantineReason) return -45;
   if (gSystemSleeping) {
     note("V11 sleep deferred session %08x prepare while sleeping", sid);
     return -35;
@@ -1137,6 +1138,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
       !codec::normalized(bytes, size, *format, &pic)) return -22;
   const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeOwner *owner = decoder(sid);
   if (!owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
       size > owner->lease.layout.inputBytes()) return -22;
@@ -1166,6 +1168,7 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
 {
   if (!frame || !gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeOwner *owner = decoder(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
@@ -1272,7 +1275,7 @@ extern "C" bool sm8750_video_native_zerocopy_init(uint32_t sid)
   if (!gCoreLock) return false;
   CoreHold hold;
   NativeOwner *o = decoder(sid);
-  if (!o || !o->tx.rawStarted || gSystemSleeping || gBringup.residentCollapsed) return false;
+  if (!o || !o->tx.rawStarted || gSystemSleeping || gBringup.residentCollapsed || gBringup.quarantineReason) return false;
   (void)gBringup.configureExternalBuffers(o->lease, o->lease.layout.rawBytes(), o->tx.rawQueueCount() + stream::Credits);
   return true;
 }
@@ -1328,9 +1331,11 @@ extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
     CoreHold hold;
     NativeOwner *o = decoder(sid);
     if (!o) rc = -22;
-    else if (!gSystemSleeping && !gBringup.residentCollapsed)
+    else if (!gSystemSleeping && !gBringup.residentCollapsed) {
       rc = gBringup.importExternalBuffer(o->lease, md, offset, bytes, pages, pageCount, pin,
                                          outIova, outSlot, freeZeroCopyPin, &handleOwned);
+      if (gBringup.quarantineReason) irisIrqDisable(gBringup);
+    }
   }
   IOFree(pages, uint64_t(pageCount) * sizeof(uint64_t));
   if (rc && !handleOwned) {
@@ -1351,6 +1356,7 @@ extern "C" int sm8750_video_native_raw_free_index(uint32_t sid)
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeOwner *o = decoder(sid);
   return o ? o->tx.findFreeRaw() : -22;
 }
@@ -1358,6 +1364,7 @@ extern "C" int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uin
 {
   if (!gCoreLock || index >= stream::Raws) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeOwner *o = decoder(sid);
   return o ? o->tx.requeueRaw(index, extIova, extSlot) : -22;
 }
@@ -1371,15 +1378,18 @@ extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame
   NativeOwner &o=*owner;
   if(frame->index==~0u && !frame->memory && frame->noOutput){
     const uint64_t tok=frame->token; *frame=native::Frame{};
-    return o.tx.ledger.retire(tok)?0:-22;
+    return o.tx.ledger.retire(tok) ? gBringup.quarantineReason : -22;
   }
   if(!frame->hasFrame()||frame->index>=stream::Raws)return -22;
   if(!o.loanActive[frame->index]||o.loans[frame->index]!=frame->memory)return -22;
   const auto index=frame->index;const auto token=frame->token;const int oldSlot=frame->zeroCopySlot;
   if(o.loans[index]){o.loans[index]->release();o.loans[index]=nullptr;}
   o.loanActive[index]=false;*frame=native::Frame{};
+  // 隔離後も貸出を返さないと終了できない。機器への再投入だけを止める。
+  if (gBringup.quarantineReason) requeue = false;
   if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)gBringup.releaseExternalBufferInFlight(o.lease, oldSlot);
-  return o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
+  const int rc = o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
+  return rc ? rc : gBringup.quarantineReason;
 }
 extern "C" int sm8750_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
@@ -1395,6 +1405,7 @@ extern "C" int sm8750_video_native_drain(uint32_t sid)
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   if (gSessions.index(sid) < 0) return -22;
   NativeOwner *o = decoder(sid);
   return o ? o->tx.beginDrain() : 0;
@@ -1403,6 +1414,7 @@ extern "C" int sm8750_video_native_drain_status(uint32_t sid,uint64_t *noOutputT
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   if (gSessions.index(sid) < 0) return -22;
   NativeOwner *o = decoder(sid);
   if (!o) return 1;
@@ -1495,8 +1507,8 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
       const int zcRc = core.unbindAllExternalBuffers(owner->lease, freeZeroCopyPin, fwQuiesced);
       if (zcRc && !rc) {
         rc = zcRc;
-        nativeSnapshot(*owner, false);
         quarantine(rc);
+        nativeSnapshot(*owner, false);
         held = core.dmaHeld;
       }
     } else {
@@ -1512,8 +1524,8 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
     if (!rc) {
       rc = core.releaseResidentSession(owner->lease);
       if (rc) {
-        nativeSnapshot(*owner, false);
         quarantine(rc);
+        nativeSnapshot(*owner, false);
         held = core.dmaHeld;
       }
     }
@@ -1588,6 +1600,7 @@ extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncP
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
+  if (gBringup.quarantineReason) return -45;
   if (gSystemSleeping) {
     note("V11 sleep deferred enc session %08x prepare while sleeping", sid);
     return -35;
@@ -1621,6 +1634,7 @@ extern "C" int sm8750_video_native_enc_acquire_input(uint32_t sid, uint32_t *ind
 {
   if (!index || !cpu || !capacity || !gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeEncOwner *o = encoder(sid);
   return o ? o->tx.acquireInput(*index, *cpu, *capacity) : -22;
 }
@@ -1637,6 +1651,7 @@ extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeEncOwner *o = encoder(sid);
   return o ? o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo) : -22;
 }
@@ -1645,6 +1660,7 @@ extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeEncOwner *owner = encoder(sid);
   if (!owner) return -22;
   auto &o = *owner;
@@ -1671,6 +1687,7 @@ extern "C" int sm8750_video_native_enc_release_output(uint32_t sid, uint32_t ind
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gBringup.quarantineReason) return gBringup.quarantineReason;
   NativeEncOwner *o = encoder(sid);
   return o ? o->tx.releaseOutput(index) : -22;
 }
@@ -1821,7 +1838,7 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
     if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason) {
       irisIrqDisable(gBringup);
       rc = gBringup.suspendResident(freeZeroCopyPin);
-      if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
+      if (rc != kOk && !gBringup.quarantineReason && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
     }
     note("sleep: kOff resident=%u collapsed=%u sessions=%u rc=%d", unsigned(gBringup.firstHfi),
          unsigned(gBringup.residentCollapsed), gBringup.leaseCount(), rc);

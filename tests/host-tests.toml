@@ -1570,6 +1570,8 @@ c++ -std=c++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-reco
 "$OUT/vt_surface_host"
 sed -n '/^      size > owner->lease.layout.inputBytes()/,/^  int rc = 0;/ { /inputBytes()/d; /^  int rc = 0;/d; p; }' \
   drivers/soc/video/Sm8750Video.cpp > "$OUT/video-input-load.inc"
+sed -En '/^extern "C" int sm8750_video_native_(raw_free_index|raw_requeue|frame_release_ext)\(/,/^\}/p' \
+  drivers/soc/video/Sm8750Video.cpp > "$OUT/video-return.inc"
 for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host load_host; do
   extra=""
   case "$t" in
