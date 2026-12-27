@@ -7852,13 +7852,17 @@ int level7(IOService *owner)
   gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
     bool rearmed = false;
-    if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
+    if (notOurs && gArgs.level >= 8 && gArgs.rejoin && gProfileLock) {
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
       if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
           gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
-        gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
-        rearmed = true;
+        // 通信許可だけでは成功が確定しない。最後の再試行で成功した場合も上限を判定する前に回数を戻す。
+        if (sameSuccessfulJoin(gJoinRequest, generation)) rejoinStep = 0;
+        if (rejoinStep < 3) {
+          gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
+          rearmed = true;
+        }
       }
       IOLockUnlock(gProfileLock);
     }
@@ -8814,7 +8818,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       const uint64_t at = nowMs();
       if (gProfileSet && gProfileFromMenu && !sm8750_wifi_security_is_enterprise(gProfile.security) &&
           gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
-        if (sameWakeJoin(gJoinRequest, e.sleepGeneration)) wakeGeneration = e.sleepGeneration;
+        if (sameSuccessfulJoin(gJoinRequest, e.sleepGeneration)) wakeGeneration = e.sleepGeneration;
         gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
       }
       IOLockUnlock(gProfileLock);
