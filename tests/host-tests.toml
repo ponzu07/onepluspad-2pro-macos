@@ -276,6 +276,9 @@ paths = ["drivers/soc/wifi/", "drivers/common/include/"]
 run = '''
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 wifi=drivers/soc/wifi/Sm8750Wifi
+sed -n -e '/^  static const uint32_t kRejoinBackoffMs/p' \
+  -e '/^  if (.*joinRequest().nativeOwner) {$/,/^  }$/p' \
+  -e '/^    if (gSta.authorized) rejoinStep = /,/^    if (rejoinStep </p' "$wifi/Sm8750Wifi.cpp" > "$OUT/wifi-rejoin.inc"
 for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             drivers/soc/wifi/tests/he_assoc.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
