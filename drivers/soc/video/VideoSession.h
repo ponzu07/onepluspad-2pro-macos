@@ -1096,6 +1096,9 @@ public:
               unsigned(r.drainAck), unsigned(r.last), psc.n);
     return 0;
   }
+  int streamInput() const {
+    return ledger.pending == stream::Credits ? -1 : ledger.freeInput();
+  }
   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
     if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
     if (ledger.paused) {
@@ -1111,8 +1114,8 @@ public:
       }
       o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
     }
-    const int index=ledger.freeInput();
-    if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
+    const int index=streamInput();
+    if(index<0)return 1; // back-pressure, no mutation
     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
