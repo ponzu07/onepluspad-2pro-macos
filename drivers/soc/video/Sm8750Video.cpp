@@ -1037,6 +1037,16 @@ template <typename Work> int onOwnStack(const Work &work)
   IOLockUnlock(gCoreLock);
   return call.rc;
 }
+// 割り込みで起きても、共有ロックを取る前に電源が切れることがある。
+// 機器の操作だけを復帰まで待たせ、所有者はロックを取り直してから検索する。
+bool waitingForPower()
+{
+  return gSystemSleeping && gBringup.residentCollapsed && !gBringup.failure && gBringup.leaseCount();
+}
+void waitForPower()
+{
+  while (waitingForPower()) IOLockSleep(gCoreLock, &gSystemSleeping, THREAD_UNINT);
+}
 // The busy budget is what VideoToolbox must hear as "not available now", so its caller decodes in software.
 int nativeStatus(int rc) { return rc == kErrBusy ? -16 : rc; }
 
@@ -1190,6 +1200,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
 {
   if (!sm8750_video_native_ready() || !bytes || !size) return -22;
   CoreHold hold;
+  waitForPower();
   NativeOwner *owner = decoder(sid);
   if (!owner || !owner->prepared || owner->error || size > owner->lease.layout.inputBytes()) return -22;
   // 枠が空くまで同じ入力が何度も届く。送信を見送るたびに負荷を増やすと、別の再生を誤って拒否する。
@@ -1218,10 +1229,11 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
 {
   if (!frame || !gCoreLock) return -22;
   CoreHold hold;
+  waitForPower();
   NativeOwner *owner = decoder(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
-  if (o.gone) return o.error;
+  if (o.gone || gBringup.failure) return o.error ? o.error : gBringup.failure;
   const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
   if (wd) gBringup.watchdogSeen |= wd;
   if (__atomic_load_n(&gIrisIrq.stormed, __ATOMIC_ACQUIRE) &&
@@ -1411,6 +1423,7 @@ extern "C" int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uin
 {
   if (!gCoreLock || index >= stream::Raws) return -22;
   CoreHold hold;
+  waitForPower();
   NativeOwner *o = decoder(sid);
   return o ? o->tx.requeueRaw(index, extIova, extSlot) : -22;
 }
@@ -1419,6 +1432,7 @@ extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame
 {
   if (!frame || !gCoreLock) return -22;
   CoreHold hold;
+  if (requeue && frame->index != ~0u) waitForPower();
   NativeOwner *owner = decoder(sid);
   if (!owner) return -22;
   NativeOwner &o=*owner;
@@ -1448,6 +1462,7 @@ extern "C" int sm8750_video_native_drain(uint32_t sid)
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  waitForPower();
   if (gSessions.index(sid) < 0) return -22;
   NativeOwner *o = decoder(sid);
   return o ? o->tx.beginDrain() : 0;
@@ -1477,6 +1492,7 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
 {
   if (!gCoreLock) return -45;
   CoreHold hold;
+  if (decoder(sid)) waitForPower();
   const int index = gSessions.index(sid);
   NativeOwner *owner = index < 0 ? nullptr : gDecoders[index];
   bool loans=false;
@@ -1651,6 +1667,7 @@ extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  waitForPower();
   NativeEncOwner *o = encoder(sid);
   if (!o) return -22;
   const int rc = o->tx.submitInput(index, token, *frame);
@@ -1666,6 +1683,7 @@ extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  waitForPower();
   NativeEncOwner *owner = encoder(sid);
   if (!owner) return -22;
   auto &o = *owner;
@@ -1692,6 +1710,7 @@ extern "C" int sm8750_video_native_enc_release_output(uint32_t sid, uint32_t ind
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  waitForPower();
   NativeEncOwner *o = encoder(sid);
   return o ? o->tx.releaseOutput(index) : -22;
 }
@@ -1707,6 +1726,7 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
 {
   if (!gCoreLock) return -45;
   CoreHold hold;
+  if (encoder(sid)) waitForPower();
   const int index = gSessions.index(sid);
   NativeEncOwner *owner = index < 0 ? nullptr : gEncoders[index];
   const int start = gSessions.closing(sid, false);
@@ -1822,6 +1842,15 @@ void Sm8750Video::stop(IOService *provider)
     PMstop();
     gPmJoined = false;
   }
+  if (gCoreLock) {
+    CoreHold hold;
+    gVideoService = nullptr;
+    // 電源通知が終了すると、休止中の利用者は復帰を待っても再開できない。
+    if (waitingForPower()) {
+      (void)restartCore(kErrStopped);
+      IOLockWakeup(gCoreLock, &gSystemSleeping, false);
+    }
+  }
   sm8750_video_vt_release_surface_root();
   IOService::stop(provider);
 }
@@ -1829,7 +1858,8 @@ void Sm8750Video::stop(IOService *provider)
 IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
 {
   if (gArgs.level != 6 || !gCoreLock) return sm8750power::kAckNow;
-  IOLockLock(gCoreLock);
+  CoreHold hold;
+  if (gVideoService != this) return sm8750power::kAckNow;
   if (state == sm8750power::kOff) {
     gSystemSleeping = true;
     int rc = kOk;
@@ -1847,12 +1877,13 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
     if (gBringup.leaseCount() && gBringup.residentCollapsed) {
       rc = gBringup.resumeResident();
       if (!rc) irisIrqEnable();
+      else if (gBringup.failure) (void)restartCore(rc);   // 待機者は電源の戻らないコアに触れず、エラーで終わる。
       note("sleep: kOn active-session resume rc=%d", rc);
     } else {
       note("sleep: kOn lazy collapsed=%u", unsigned(gBringup.residentCollapsed));
     }
+    IOLockWakeup(gCoreLock, &gSystemSleeping, false);
   }
-  IOLockUnlock(gCoreLock);
   return sm8750power::kAckNow;
 }
 

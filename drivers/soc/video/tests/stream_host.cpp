@@ -172,6 +172,172 @@ struct Fixture {
   void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}
   void close() {CHECK(tx.shutdown()==0);CHECK(peer.stops==2&&peer.closes==1&&tx.r.closed);}
 };
+class IOMemoryDescriptor {
+ public:
+  unsigned releases = 0;
+  void release() { ++releases; }
+};
+#include "vt/Sm8750VideoNative.h"
+
+namespace {
+struct NativeOwner {
+  SelfTest<Peer> &tx;
+  IOMemoryDescriptor *loans[stream::Raws]{};
+  bool loanActive[stream::Raws]{};
+  unsigned lease = 0;
+};
+NativeOwner *activeOwner;
+NativeOwner *decoder(uint32_t sid) { return activeOwner && sid == activeOwner->tx.sessionId ? activeOwner : nullptr; }
+constexpr bool gCoreLock = true;
+struct CoreHold { CoreHold() {} };
+void freeZeroCopyPin(void *) {}
+struct {
+  int failure = 0;
+  bool firstHfi = true, residentCollapsed = false;
+  unsigned users = 0;
+  int resumeError = 0;
+  unsigned leaseCount() const { return users; }
+  void releaseExternalBufferInFlight(unsigned, int) {}
+  bool domainPowerReady() const { return !residentCollapsed; }
+  int suspendResident(void (*)(void *)) { residentCollapsed = true; return kOk; }
+  int resumeResident() {
+    if (resumeError) return failure = resumeError;
+    residentCollapsed = false;
+    return kOk;
+  }
+} gBringup;
+bool gSystemSleeping;
+constexpr int THREAD_UNINT = 0;
+unsigned waits, wakes, restarts, irqs;
+void IOLockSleep(bool, bool *event, int)
+{
+  CHECK(event == &gSystemSleeping && gSystemSleeping);
+  // 初回の起床だけではまだ電源が戻っていない。
+  if (++waits >= 2) gSystemSleeping = gBringup.residentCollapsed = false;
+}
+void IOLockWakeup(bool, bool *event, bool)
+{
+  // 起こす時点で、待機者が電源の切れたコアに触れない状態になっている。
+  CHECK(event == &gSystemSleeping && !gBringup.residentCollapsed);
+  ++wakes;
+}
+bool restartCore(int rc)
+{
+  CHECK(rc && (rc == gBringup.failure || rc == kErrStopped));
+  ++restarts;
+  gBringup.failure = 0;
+  gBringup.residentCollapsed = gBringup.firstHfi = false;
+  return true;
+}
+template <class Core> void irisIrqDisable(Core &) {}
+void irisIrqEnable() { ++irqs; }
+void note(const char *, ...) {}
+struct { unsigned level = 6; } gArgs;
+namespace sm8750power { constexpr int kAckNow = 0; constexpr unsigned long kOff = 0; }
+using IOReturn = int;
+struct IOService { void stop(IOService *) {} };
+struct Sm8750Video : IOService {
+  IOReturn setPowerState(unsigned long, IOService *);
+  void stop(IOService *);
+} service;
+bool gPmJoined;
+void PMstop() {}
+void sm8750_video_vt_release_surface_root() {}
+NativeOwner *encoder(uint32_t sid) { return decoder(sid); }
+Sm8750Video *gVideoService = &service;
+#include "video-power-wait.inc"
+}
+#include "video-return.inc"
+extern "C" bool sm8750_video_native_ready(void) { return true; }
+#include "video-entry.inc"
+
+static void powerWaitTests()
+{
+  // 休止で電源が切れた利用中のセッションだけが、電源の復帰まで待つ。
+  for (bool asleep : {false, true})
+    for (bool collapsed : {false, true})
+      for (unsigned users : {0u, 1u})
+        for (int error : {kOk, kErrSmmu}) {
+          gSystemSleeping = asleep;
+          gBringup.residentCollapsed = collapsed;
+          gBringup.users = users;
+          gBringup.failure = error;
+          waits = 0;
+          CHECK(sm8750_video_native_raw_requeue(0, 0, 0, -1) == -22);
+          CHECK(waits == (asleep && collapsed && users && !error ? 2u : 0u));
+        }
+  // 画像のない出力と、再投入しない返却は機器に触れないので待たない。
+  gBringup = {};
+  gSystemSleeping = gBringup.residentCollapsed = true;
+  gBringup.users = 1;
+  waits = 0;
+  native::Frame empty;
+  empty.index = ~0u;
+  empty.noOutput = true;
+  CHECK(sm8750_video_native_frame_release_ext(0, &empty, 0, -1, true) == -22 && !waits);
+  Fixture f;
+  f.start(1);
+  f.peer.output(1);
+  f.pump();
+  SelfTest<Peer>::OutputFrame out;
+  CHECK(f.tx.popOutput(out));
+  NativeOwner owner{f.tx};
+  activeOwner = &owner;
+  IOMemoryDescriptor md;
+  native::Frame frame;
+  frame.index = out.index;
+  frame.token = out.token;
+  owner.loanActive[out.index] = true;
+  owner.loans[out.index] = frame.memory = &md;
+  const auto sent = f.peer.ftbs;
+  CHECK(!sm8750_video_native_frame_release_ext(f.sid, &frame, 0, -1, false));
+  CHECK(!waits && !frame.hasFrame() && md.releases == 1 && f.peer.ftbs == sent);
+  // 再投入は待ってから1回だけ届く。
+  CHECK(!sm8750_video_native_raw_requeue(f.sid, out.index, 0, -1));
+  CHECK(waits == 2 && f.peer.ftbs == sent + 1);
+
+  // 機器に触れる入口は、復号と符号化のどれも待つ。
+  const uint8_t byte = 0;
+  const auto waited = [](auto enter) {
+    gBringup = {};
+    gBringup.users = 1;
+    gSystemSleeping = gBringup.residentCollapsed = true;
+    waits = 0;
+    (void)enter();
+    return waits == 2;
+  };
+  CHECK(waited([&] { return sm8750_video_native_submit(f.sid, &byte, 1, 1, true); }));
+  CHECK(waited([&] { return sm8750_video_native_poll(f.sid, &frame); }));
+  CHECK(waited([&] { return sm8750_video_native_drain(f.sid); }));
+  CHECK(waited([&] { return sm8750_video_native_close(f.sid); }));
+  CHECK(waited([&] { return sm8750_video_native_enc_submit_input(f.sid, 0, 1, nullptr); }));
+  CHECK(waited([&] { return sm8750_video_native_enc_poll(f.sid, nullptr); }));
+  CHECK(waited([&] { return sm8750_video_native_enc_release_output(f.sid, 0); }));
+  CHECK(waited([&] { return sm8750_video_native_enc_close(f.sid); }));
+  activeOwner = nullptr;
+
+  // 復帰に失敗したコアは切ってから、待機者を起こす。
+  for (int error : {kOk, kErrSmmu}) {
+    gBringup = {};
+    gBringup.users = 1;
+    wakes = restarts = irqs = 0;
+    CHECK(service.setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow && waitingForPower() && !wakes);
+    gBringup.resumeError = error;
+    CHECK(service.setPowerState(1, nullptr) == sm8750power::kAckNow && !waitingForPower());
+    CHECK(wakes == 1 && restarts == unsigned(error != 0) && irqs == unsigned(!error));
+  }
+  // 休止中にサービスが終わると復帰の通知は来ない。コアを切って待機者を終わらせ、遅れた通知も無視する。
+  gBringup = {};
+  gBringup.users = 1;
+  CHECK(service.setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow && waitingForPower());
+  gSystemSleeping = true;
+  wakes = restarts = 0;
+  service.stop(nullptr);
+  CHECK(!waitingForPower() && restarts == 1 && wakes == 1 && !gVideoService);
+  gSystemSleeping = false;
+  CHECK(service.setPowerState(sm8750power::kOff, nullptr) == sm8750power::kAckNow && !gSystemSleeping);
+}
+
 static void preparedInputTests() {
   // Session creation may finish well before its first compressed sample. It
   // must not decode the default fixture, start output, or acquire a credit.
@@ -767,7 +933,7 @@ static void passiveHardwareTests() {
   // Corrupt indices/size must never authorize an out-of-bounds pending-head read.
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
-int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
+int main() { powerWaitTests();preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
   queuedSizeTests();
   stockReplyWindowTests();
   firstTimeoutObservationTests();passiveHardwareTests();

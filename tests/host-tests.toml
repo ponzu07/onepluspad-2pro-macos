@@ -1578,6 +1578,14 @@ c++ -std=c++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-reco
 "$OUT/vt_dec_host_session"
 sed -n '/^  if .*size > owner->lease.layout.inputBytes()/,/^  int rc = 0;/ { /inputBytes()/d; /^  int rc = 0;/d; p; }' \
   drivers/soc/video/Sm8750Video.cpp > "$OUT/video-input-load.inc"
+sed -n '/^bool waitingForPower()/,/^}/p; /^void waitForPower()/,/^}/p; /^IOReturn Sm8750Video::setPowerState(/,/^}/p' \
+  drivers/soc/video/Sm8750Video.cpp > "$OUT/video-power-wait.inc"
+sed -En '/^extern "C" int sm8750_video_native_(raw_requeue|frame_release_ext)\(/,/^\}/p' \
+  drivers/soc/video/Sm8750Video.cpp > "$OUT/video-return.inc"
+# The other entry points up to where they look their session up, and the service's stop.
+awk '/^extern "C" int sm8750_video_native_(submit|poll|drain|close|enc_submit_input|enc_poll|enc_release_output|enc_close)\(/ { p = 1 }
+  p && /gSessions|= (decoder|encoder)\(/ { print "  return -22;\n}"; p = 0 } p
+  /^void Sm8750Video::stop\(/ { s = 1 } s { print } /^}/ { s = 0 }' drivers/soc/video/Sm8750Video.cpp > "$OUT/video-entry.inc"
 for t in direct_host vt_contract_host vt_sync_host geometry_host session_host hevc_host stream_host video_host vt_host load_host; do
   extra=""
   case "$t" in
