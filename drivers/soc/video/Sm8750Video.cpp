@@ -1196,7 +1196,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
   if (!owner->tx.r.etb || owner->tx.streamInput() >= 0) {
     auto &d = owner->lease.demand;
     const uint64_t cycles = d.cycles();
-    d.queued(nowUs(), size);
+    d.queued(nowUs(), owner->tx.largestInput(size));
     if (d.cycles() != cycles) (void)gBringup.retune();
   }
   int rc = 0;
