@@ -2909,7 +2909,8 @@ IOReturn Sm8750Dwc3::setPowerState(unsigned long state, IOService *)
     if (!done) note("sleep: the USB thread did not answer within 500 ms (it acts at its next pass)");
     return sm8750power::kAckNow;
   }
-  if (gSleep.state() == SleepState::awake) {   // the power tree's first on
+  if (gSleep.state() == SleepState::awake) {   // 初回の電源投入か、USBが停止要求を受け取る前の復帰。
+    gSleepAsk = kAskNone;
     IOLockUnlock(gSleepLock);
     return sm8750power::kAckNow;
   }
