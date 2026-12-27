@@ -1694,7 +1694,7 @@ private:
           composeRows(plan, job, o, on, INT64_MAX);
           if (plan.damage && base) audit(plan, *base, on, job, o);
           commitJob(panelState, plan, false, on);
-          if (plan.full) unfinished = false;
+          if (plan.presentedBase(false, true)) unfinished = false;
         }
         if (plan.full) lastFull = now;
         if (!job.refresh && (plan.full || plan.damage)) result.copiedArea += planArea(plan);
@@ -1706,7 +1706,7 @@ private:
         if (plan.bootBack) flippedSurface = flippedCursor = nullptr;
       } else {
         commitJob(panelState, plan, flipped, on);
-        if (flipped) unfinished = false;
+        if (plan.presentedBase(flipped, false)) unfinished = false;
       }
     }
     finishAt(now + cost, flipped);
@@ -1725,7 +1725,7 @@ private:
           abortedJob(panelState, refreshPlan, refreshOn);
         } else {
           commitJob(panelState, refreshPlan, false, refreshOn);
-          if (refreshPlan.full) unfinished = false;
+          if (refreshPlan.presentedBase(false, true)) unfinished = false;
         }
         refreshRunning = false;
       }

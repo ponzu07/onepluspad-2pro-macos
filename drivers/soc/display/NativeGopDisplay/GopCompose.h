@@ -658,6 +658,8 @@ struct PanelState {   // the copy thread's
   Rect sinceFull;         // the bounding box of the frames' damage composed since the last whole composition (a refresh's area)
 };
 struct Plan {
+  // カーソルだけを反映した場合、予備の全画面コピーは実行していない。
+  bool presentedBase(bool flipped, bool copied) const { return flipped ? !cursorOnlyFlip : copied && full; }
   bool tryFlip = false;      // offer base (and/or hardware cursor) to the DPU first
   bool cursorOnlyFlip = false;  // flip mode: keep current flipped base and update/hide hardware cursor only
   unsigned count = 0;        // the rectangles to compose into the boot framebuffer (when not flipped)

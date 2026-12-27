@@ -140,6 +140,62 @@ static void testPlanPolicy()
     CHECK(!gopscale::identity(geometry, 3876, 2742, 3392, 2400));
 }
 
+// Aの表示中にBの反映が失敗しても、カーソルの移動と非表示でBの再提示を取り消さない。
+static void testCursorDuringRetry()
+{
+    const Rect whole = panelRect(3392, 2400);
+    int a, b, glyph;
+    for (const bool scaled : {false, true}) {
+        const BaseGeometry geometry{scaled ? panelRect(3876, 2742) : whole, whole};
+        Pipeline pipe;
+        PanelState panel;
+        LayerChange change;
+        SwapLayers swap;
+        swap.mask = 1;
+        swap.surface[0] = &a;
+        swap.geometry = geometry;
+        Job frame = pipe.swapJob(swap, true, &change);
+        auto plan = [&](const Job &job, Rect cursor, bool retry) {
+            return gopscale::plan(panel, job, geometry, cursor, whole, scaled, true, retry, false);
+        };
+        commitJob(panel, plan(frame, {}, false), true, {});
+        pipe.swapDone(true);
+        swap.surface[0] = &b;
+        frame = pipe.swapJob(swap, true, &change);
+        CHECK(frame.base == &b && plan(frame, {}, false).tryFlip);
+        pipe.pending = true;
+        swap.mask = 2;
+        swap.surface[1] = &glyph;
+        Job move = pipe.swapJob(swap, true, &change);
+        bool unfinished = true;
+        Job retry;
+        for (int i = 0; i < 3; ++i) {
+            if (i) {
+                swap.cursor.destination.x = i;
+                if (i == 2) swap.surface[1] = nullptr;
+                move = pipe.swapJob(swap, true, &change);
+            }
+            CHECK(move.kind == Job::kCursor && !pipe.retryJob(unfinished, &retry));
+            const Rect cursor = move.overlay ? Rect{i, 0, 16, 16} : Rect{};
+            const Plan update = plan(move, cursor, unfinished);
+            CHECK(update.tryFlip && update.cursorOnlyFlip);
+            CHECK(!update.presentedBase(false, false) && update.presentedBase(false, true));
+            if (update.presentedBase(true, false)) unfinished = false;
+            commitJob(panel, update, true, cursor);
+            CHECK(unfinished && panel.flipped && panel.cursor == cursor);
+        }
+        pipe.swapDone(true);
+        CHECK(pipe.retryJob(unfinished, &retry) && retry.base == &b && !retry.overlay);
+        CHECK(verdict(retry, false, true) == Verdict::Unfinished);
+        CHECK(verdict(retry, true, true) == Verdict::Draw);
+        const Plan again = plan(retry, {}, unfinished);
+        CHECK(again.tryFlip && !again.cursorOnlyFlip && again.presentedBase(true, false));
+        commitJob(panel, again, true, {});
+        unfinished = !again.presentedBase(true, false);
+        CHECK(!pipe.retryJob(unfinished, &retry));
+    }
+}
+
 static void testBilinearScaler()
 {
     Tables tables;
@@ -231,6 +287,7 @@ int main()
     testHalved();
     testPlanPolicy();
     testCursor();
+    testCursorDuringRetry();
     testBilinearScaler();
     std::printf("scaled retry, CPU bilinear fallback, no-VBL-spin and 200%% equivalence: %u failure(s)\n", failures);
     return failures ? 1 : 0;

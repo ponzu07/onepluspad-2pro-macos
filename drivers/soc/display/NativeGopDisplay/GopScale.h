@@ -57,7 +57,7 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
     return draw;
   const bool fullJob = job.kind == gopcompose::Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base) || retryPending) {
-    if (panel.flipped && !fullJob && !retryPending) {
+    if (panel.flipped && !fullJob) {
       if (cursor.empty() && panel.cursor.empty())
         return draw;
       if (flipEnabled && job.flip && !job.refresh) {

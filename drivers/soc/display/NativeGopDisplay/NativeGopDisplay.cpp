@@ -1115,11 +1115,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         queueRefresh(refresh);
     }
     const bool vsyncClients = vsyncClientsWanted();
+    const bool retry = fPipe.layers.surface[0] && __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
     const bool hasActivity = fFrames != frames ||
                              at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
                              !fInFlight.empty() || fPipe.refreshLeft != 0 ||
-                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) ||
-                             vsyncClients || timedHeld;
+                             retry || vsyncClients || timedHeld;
     if (fVsyncEvent) {
         ensureDpuVsync();
         if (hasActivity)
@@ -1127,7 +1127,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     }
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
         fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
-        fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), !fInFlight.empty(),
+        fPipe.refreshLeft, retry, !fInFlight.empty(),
         at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
     fVblIdle = vbl.idleStopped;
     if (vbl.darkStopped && !fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
@@ -2214,6 +2214,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         return flipExternal(job, finished, covered, flipped);
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
+    const bool retryPending = __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
     switch (gopcompose::verdict(job, finished, fFrameCovered)) {
     case gopcompose::Verdict::NotNeeded:
         return;
@@ -2271,7 +2272,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
     }
     const bool frameCovered = job.refresh ? fFrameCovered : covered;
     gopcompose::Plan plan = gopscale::plan(fPanel, job, geometry, onPanel, whole, scaled, fFlipMode,
-                                           __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
+                                           retryPending,
                                            gopcompose::damageAllowed(!fDamageAuditOff, frameCovered, fullDue));
     Sm8750DpuFlipRequest request{};
     request.result = kSm8750DpuFlipPaused;   // until it is offered
@@ -2297,7 +2298,9 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
     }
     if (!*flipped && plan.count && base && compressed(base)) {   // not to be copied: the frame before stays
         fPanel.current = false;
-        __atomic_store_n(&fUnfinished, sm8750DpuFlipPasses(kSm8750DpuPanel, request.result), __ATOMIC_RELEASE);
+        // カーソルだけの反映が断られても、待っている主画像の再提示は続ける。
+        __atomic_store_n(&fUnfinished, (plan.cursorOnlyFlip && retryPending) || sm8750DpuFlipPasses(kSm8750DpuPanel, request.result),
+                         __ATOMIC_RELEASE);
         return;
     }
     if (!*flipped && plan.count && compose(plan, job, base, pointer, &copied)) {   // a refresh a swap cut short
@@ -2322,7 +2325,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
             setFlippedSurface(nullptr, {});
         }
     }
-    if (*flipped || (plan.count && plan.full))   // the panel shows the whole current state again
+    if (plan.presentedBase(*flipped, copied))
         __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
     if (latched || copied)
