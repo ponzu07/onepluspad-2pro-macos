@@ -47,7 +47,14 @@ struct FakeHost {
   IOLock *lock = nullptr;
 } gHost;
 
-UfsRootDiagnostics gRootDiagnostic;
+// 書き込み直後に別要求が診断欄を上書きした状態を再現する。
+struct FakeDiagnostics : UfsRootDiagnostics {
+  struct {
+    uint32_t recorded = 0, other = 0;
+    void operator= (uint32_t n) { recorded = n; }
+    operator uint32_t () const { return other; }
+  } residual;
+} gRootDiagnostic;
 uint32_t gHcIs = 0;
 uint32_t gHcDb = 0;
 bool gIrqMode = false;
@@ -162,6 +169,32 @@ void setupSlots ()
                       gExtraData + s * kDataMax, 0x882000000ULL + s * kDataMax);
   }
   hostSlotsInit (4, nullptr);
+}
+
+void testResponseResidual ()
+{
+  setupSlots ();
+  const UfsSlot slot = ufsSlot (0);
+  uint8_t *rsp = slot.ucd + kRspOffset;
+  memset (rsp, 0, 64);
+  rsp[0] = 0x21;
+  rsp[3] = static_cast<uint8_t> (slot.entry);
+  auto check = [&] (uint8_t flags, uint32_t missing, uint32_t other, uint32_t *got = nullptr) {
+    putBe32 (rsp + 12, missing);
+    rsp[1] = flags;
+    gRootDiagnostic.residual.other = other;
+    uint32_t scsi = 0xffff;
+    const IOReturn result = hostScsiCheckResponse (slot, 0, 4096, &scsi, got);
+    assert (scsi == 0 && gRootDiagnostic.residual.recorded == missing);
+    return result;
+  };
+  assert (check (0, 4, 0) == kIOReturnIOError);
+  assert (check (0, 0, 4) == kIOReturnSuccess);
+  assert (check (0x20, 4, 0) == kIOReturnIOError);
+  uint32_t got = 0;
+  assert (check (0x20, 4, 8, &got) == kIOReturnSuccess && got == 4092);
+  assert (check (0x20, 4097, 4, &got) == kIOReturnIOError);
+  assert (check (0x40, 4, 0, &got) == kIOReturnIOError);
 }
 
 void testPrepareIssueAndCompleteBarriers ()
@@ -330,6 +363,7 @@ void testCoherentCbarUpgrade ()
 
 int main ()
 {
+  testResponseResidual ();
   testPrepareIssueAndCompleteBarriers ();
   testPhysPagesBatchCoherentPath ();
   testCoherentCbarUpgrade ();
