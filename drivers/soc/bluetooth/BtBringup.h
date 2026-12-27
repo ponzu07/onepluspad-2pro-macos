@@ -25,8 +25,7 @@
 //   - every PMIC write is one of BT_EN's five registers (BtHw.h), each read back; only on an APID owned by EE 0;
 //   - every poll is bounded and its timeout an error; a failure stops the ladder there and leaves the hardware safe (safeOff: the
 //     engine stopped, the pins back to inputs with pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put);
-//   - a pending sleep or stop (Hw::cancelled) ends any poll at once with kBtCancelled, except that a frame begun is sent to its end:
-//     a sleep keeps the controller, which would wait for the rest.
+//   - 初期化を中断すると電源を切る。通常の休止では接続を保つため、送信を始めたフレームは最後まで送る。
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -303,8 +302,8 @@ inline void portStopTx(Port &p)
   seWr(p, kMIrqClear, kIrqCmdCancel | kMCmdDone, "clear the main sequencer's cancel");
 }
 
-// Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled (nothing was sent).
-inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+// 休止後に同じフレームを送れるのは、送信開始前に中断した場合だけ。
+inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs, bool setup = false)
 {
   using namespace detail;
   if (!n) return kBtOk;
@@ -317,24 +316,16 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
   seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "main sequencer: START_TX");
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   size_t i = 0;
-  while (i < n) {
-    if ((seRd(p, kTxFifoStatus) & kTxWordsMask) < p.txDepth) {
+  while (i < n || !(seRd(p, kMIrqStatus) & kMCmdDone)) {
+    if (i < n && (seRd(p, kTxFifoStatus) & kTxWordsMask) < p.txDepth) {
       const size_t take = n - i < 4 ? n - i : 4;
       seWr(p, kTxFifo, packWord(b + i, take), "TX FIFO word");
       i += take;
       continue;
     }
-    if (hw.nowUs(hw.ctx) >= deadline) {
-      ++p.txTimeouts;
-      portStopTx(p);
-      return kBtTx;
-    }
-    if (p.rxOn) (void)portPoll(p);
-    hw.udelay(hw.ctx, 5);
-  }
-  while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
-    if (hw.nowUs(hw.ctx) >= deadline) {
-      ++p.txTimeouts;
+    const bool cancel = setup && cancelled(hw);
+    if (cancel || hw.nowUs(hw.ctx) >= deadline) {
+      if (!cancel) ++p.txTimeouts;
       portStopTx(p);
       return kBtTx;
     }
@@ -455,7 +446,7 @@ inline SetupIo portSetupIo(PortSetup &ps)
   io.ctx = &ps;
   io.send = [](void *c, const uint8_t *b, size_t n) {
     PortSetup *s = static_cast<PortSetup *>(c);
-    return portSend(*s->port, b, n, 2000) ? -1 : 0;
+    return portSend(*s->port, b, n, 2000, true) ? -1 : 0;
   };
   io.drain = [](void *c, unsigned ms) { return portDrain(*static_cast<PortSetup *>(c)->port, ms) ? -1 : 0; };
   io.event = [](void *c, uint8_t *ev, size_t cap, unsigned ms) {
