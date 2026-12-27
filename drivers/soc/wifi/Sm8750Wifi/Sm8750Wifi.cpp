@@ -4011,6 +4011,8 @@ void recordAppleJoin(uint32_t generation, uint32_t result, uint64_t now)
   const bool done = gJoinRequest.finish(generation, result, now, gRestarts);
   const uint32_t terminal = gJoinRequest.result(now);
   IOLockUnlock(gProfileLock);
+  // 再起動の計時は初回の開通までだが、休止時には直近の接続先が必要。
+  if (done && terminal == 1 && gPass.opened) gLastNet = gSta.choice.net;
   if (done) note("Sm8750WifiAppleJoinV1 terminal generation %u result %u", generation, terminal);
 }
 
